@@ -64,7 +64,7 @@
       <label class="switch"><input type="checkbox" id="eSmooth" data-path="encoder.smooth_mitigation">
         <span>Smooth resolution curve<small>Lower the picture size gradually when bandwidth drops, instead of in big steps. Turn off only if pictures freeze.</small></span></label>
       <label class="switch"><input type="checkbox" id="eVaMem" data-path="encoder.va_memory">
-        <span>GPU memory hand-over<small>Keep decoded frames in GPU memory (faster on most Intel/AMD GPUs). Turn off if hardware encoding shows corrupted pictures.</small></span></label>
+        <span>GPU memory hand-over<small>Experimental: keep decoded frames in GPU memory. Falls back to normal memory by itself when the video stage cannot take it.</small></span></label>
     </details>
     <div class="row"><button class="primary" id="eSave">Save</button><span class="hint" id="eMsg" role="status" aria-live="polite"></span></div>
   </section>

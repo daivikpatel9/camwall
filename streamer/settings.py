@@ -45,7 +45,7 @@ DEFAULT_ENCODER_ELEMENT = {"va": "vah264lpenc", "software": "x264enc"}
 ENCODER_DEFAULTS = {
     "mode": "va", "element": "", "bits_per_pixel": 0.08, "min_height": 180, "min_fps": 5.0,
     "min_bitrate": 60_000, "start_bitrate": 1_000_000, "max_bitrate": 8_000_000,
-    "smooth_mitigation": True, "va_memory": True, "stall_seconds": 10.0, "rtsp_latency_ms": 200,
+    "smooth_mitigation": True, "va_memory": False, "stall_seconds": 10.0, "rtsp_latency_ms": 200,
 }
 
 
@@ -301,7 +301,7 @@ def _encoder(v: _V, e: dict) -> dict:
         "max_bitrate": v.num(e, "max_bitrate", "encoder.max_bitrate", d["max_bitrate"], integer=True, lo=10_000,
                              hi=200_000_000),
         "smooth_mitigation": v.boolean(e, "smooth_mitigation", "encoder.smooth_mitigation", True),
-        "va_memory": v.boolean(e, "va_memory", "encoder.va_memory", True),
+        "va_memory": v.boolean(e, "va_memory", "encoder.va_memory", False),
         "stall_seconds": v.num(e, "stall_seconds", "encoder.stall_seconds", d["stall_seconds"], lo=2, hi=600),
         "rtsp_latency_ms": v.num(e, "rtsp_latency_ms", "encoder.rtsp_latency_ms", d["rtsp_latency_ms"],
                                  integer=True, lo=0, hi=10_000),

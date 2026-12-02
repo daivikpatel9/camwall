@@ -1011,7 +1011,25 @@ class Camera:
             # Keep frames on the GPU (webrtcsink then scales with vapostproc per
             # viewer). va_memory = false downloads them to system memory instead.
             cf = Gst.ElementFactory.make("capsfilter", None)
-            mem = "video/x-raw(memory:VAMemory)" if self.app.cfg["encoder"]["va_memory"] else "video/x-raw"
+            use_va_mem = bool(self.app.cfg["encoder"]["va_memory"])
+            if use_va_mem:
+                # This webrtcsink build may not take VAMemory on its input: ask
+                # before linking, and download to system memory if it does not
+                # (otherwise the link fails and no camera ever shows video).
+                try:
+                    q_in = self.pipeline.get_by_name("in") if self.pipeline is not None else None
+                    accepted = q_in.get_static_pad("sink").query_caps(None) if q_in is not None else None
+                    if accepted is not None and not accepted.can_intersect(
+                            Gst.Caps.from_string("video/x-raw(memory:VAMemory)")):
+                        use_va_mem = False
+                        if not getattr(self.app, "_va_mem_warned", False):
+                            self.app._va_mem_warned = True
+                            self.log(logging.WARNING, "GPU memory hand-over is not supported by this "
+                                     "webrtcsink; using system memory instead")
+                except Exception:
+                    use_va_mem = False
+            self.va_mem_effective = use_va_mem
+            mem = "video/x-raw(memory:VAMemory)" if use_va_mem else "video/x-raw"
             cf.set_property("caps", Gst.Caps.from_string(mem))
             els.append(cf)
         p = self.pipeline
@@ -1062,7 +1080,7 @@ class Camera:
         except Exception:
             pass
         enc = self.app.cfg["encoder"]
-        va_mem = enc["mode"] == "va" and enc["va_memory"]
+        va_mem = enc["mode"] == "va" and enc["va_memory"] and getattr(self, "va_mem_effective", True)
         names = ["tee", "queue", "valve"] + (["vapostproc"] if va_mem else []) + [
             "videoconvert", "videoscale", "capsfilter", "jpegenc", "appsink"]
         els = []

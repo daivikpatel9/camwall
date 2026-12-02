@@ -45,7 +45,7 @@ DEFAULTS = {
              "cameras": {}},
     "encoder": {"mode": "va", "element": "", "bits_per_pixel": 0.08, "min_height": 180, "min_fps": 5,
                 "min_bitrate": 60000, "start_bitrate": 1000000, "max_bitrate": 8000000,
-                "smooth_mitigation": True, "va_memory": True},
+                "smooth_mitigation": True, "va_memory": False},
     # stills (wall tiles are never blank): sample the live video every N s;
     # fetch an RTSP camera's snapshot address every N s while it is not live
     "stills": {"live_sample_seconds": 10, "http_seconds": 300},
@@ -434,7 +434,7 @@ def validate(s):
         if not oe["min_bitrate"] <= oe["start_bitrate"] <= oe["max_bitrate"]:
             errs.add("encoder.start_bitrate", "must be between the minimum and maximum bitrate")
     oe["smooth_mitigation"] = _bool(errs, "encoder.smooth_mitigation", e.get("smooth_mitigation", True))
-    oe["va_memory"] = _bool(errs, "encoder.va_memory", e.get("va_memory", True))
+    oe["va_memory"] = _bool(errs, "encoder.va_memory", e.get("va_memory", False))
     return out, errs
 
 

@@ -25,7 +25,7 @@ EXAMPLE = {
              "snapshot_seconds": 60, "battery_snapshot_seconds": 0, "exclude": []},
     "encoder": {"mode": "va", "element": "", "bits_per_pixel": 0.08, "min_height": 180, "min_fps": 5,
                 "min_bitrate": 60000, "start_bitrate": 1000000, "max_bitrate": 8000000,
-                "smooth_mitigation": True, "va_memory": True},
+                "smooth_mitigation": True, "va_memory": False},
 }
 
 
