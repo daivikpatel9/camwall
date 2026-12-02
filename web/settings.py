@@ -52,7 +52,7 @@ DEFAULTS = {
 }
 RING_CAMERA_DEFAULTS = {"name": "", "always_on": False, "source": "auto", "snapshot_seconds": None,
                         "wake_min_gap_seconds": None, "max_live_seconds_per_hour": None}
-CAMERA_DEFAULTS = {"codec": "auto", "max_bitrate": None, "fps": None, "on_demand": False, "idle_stop_seconds": None,
+CAMERA_DEFAULTS = {"codec": "auto", "max_bitrate": None, "fps": None, "on_demand": True, "idle_stop_seconds": None,
                    "still_source": "auto", "still_seconds": None, "snapshot_url": ""}
 STILL_SOURCES = ("auto", "live", "http", "off")
 HTTP_URL = re.compile(r"^(https?)://(?:([^:@/]*)(?::([^@/]*))?@)?([^:/?#@]+|\[[^\]]+\])(?::(\d+))?([/?][^#]*)?$", re.I)
@@ -304,7 +304,7 @@ def validate(s):
         cam["codec"] = codec
         cam["max_bitrate"] = _int(errs, p + ".max_bitrate", c.get("max_bitrate"), 50000, 100000000, True)
         cam["fps"] = _int(errs, p + ".fps", c.get("fps"), 1, 60, True)
-        cam["on_demand"] = _bool(errs, p + ".on_demand", c.get("on_demand", False))
+        cam["on_demand"] = _bool(errs, p + ".on_demand", c.get("on_demand", True))
         cam["idle_stop_seconds"] = _int(errs, p + ".idle_stop_seconds", c.get("idle_stop_seconds"), 0, 3600, True)
         src = c.get("still_source") or "auto"
         if src not in STILL_SOURCES:

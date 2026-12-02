@@ -104,7 +104,7 @@ function openForm(cam) {
   if (cam) urlToFields(); else { cf("cfPreset").value = "h264Preview_01_main"; cf("cfPath").value = "/h264Preview_01_main"; cf("cfPort").value = "554"; }
   cf("cfCodec").value = cam ? cam.codec || "auto" : "auto";
   cf("cfMaxB").value = cam && cam.max_bitrate ? Math.round(cam.max_bitrate / 1000) : "";
-  cf("cfOnDemand").checked = cam ? !!cam.on_demand : false;
+  cf("cfOnDemand").checked = cam ? !!cam.on_demand : true;
   cf("cfStillSrc").value = cam && cam.still_source ? cam.still_source : "auto";
   cf("cfStillSecs").value = cam && cam.still_seconds != null ? cam.still_seconds : "";
   cf("cfSnapUrl").value = cam && cam.snapshot_url ? cam.snapshot_url : "";
