@@ -13,7 +13,9 @@
 &#xD;
 Uses host networking: ports 8080 (web) and 8443 (WebRTC signalling) must be free on the server (change them under "Show more settings" if another container uses them, e.g. a UniFi controller on 8443). Needs the Intel iGPU at /dev/dri (Unraid loads the i915 driver by itself on 6.10 and later; check with: ls /dev/dri). Without it, choose the Software encoder in camwall's settings.&#xD;
 &#xD;
-After the first start run the self-test in the Unraid terminal: docker exec camwall python3 /app/streamer/streamer.py --selftest</Overview>
+After the first start run the self-test in the Unraid terminal: docker exec camwall python3 /app/streamer/streamer.py --selftest&#xD;
+&#xD;
+Optional: the admin Health page shows CPU, memory and the GPU frequency without extra rights. The GPU busy % needs intel_gpu_top (igt-gpu-tools, not in the image by default) and permission to read the i915 performance counters: add --cap-add=PERFMON (--cap-add=SYS_ADMIN on kernels older than 5.8) to Extra Parameters, or set kernel.perf_event_paranoid=0 on the server. See the README, Health page.</Overview>
   <Category>HomeAutomation: Security:</Category>
   <WebUI>http://[IP]:[PORT:8080]/</WebUI>
   <TemplateURL>https://raw.githubusercontent.com/daivikpatel9/camwall/main/unraid/camwall.xml</TemplateURL>

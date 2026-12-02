@@ -27,7 +27,11 @@ API
   POST   /api/displays/<name>/duplicate   {"name", "width"?, "height"?} independent (scaled) copy
   POST   /api/displays/<name>/device      viewer size report {w, h, dpr, ua, rotation}
   POST   /api/cameras/<id>/aspect         {width, height} learned from a playing video
-  GET    /api/cameras/<id>/snapshot       latest still (JPEG) from the streamer, or 404
+  GET    /api/cameras/<id>/snapshot       latest still (JPEG) from the streamer, or 404; ?w=<px> asks
+                                          for a smaller copy (bounded sizes); ETag/If-None-Match,
+                                          X-Still-At (unix s) and X-Still-Source headers
+  POST   /api/cameras/snapshot-test       {"id", "url", "snapshot_url"} -> {"ok", "bytes", "width",
+                                          "height", "ms"} | {"ok": false, "error"} (admin)
   GET    /api/ring/status                 streamer's Ring status (+ "available"), 502 if unreachable
   POST   /api/ring/login|2fa|logout       forwarded to the streamer; the password is never
                                           logged, stored or echoed
@@ -91,7 +95,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import audio as audio_mod        # noqa: E402  (stdlib-only sibling modules)
 import auth as auth_mod          # noqa: E402
 import idlecheck                 # noqa: E402
+import screenstats               # noqa: E402
 import settings as settings_mod  # noqa: E402
+import verdict                   # noqa: E402
 # camwall_config.py sits next to entrypoint.py (/app in the image), shared by all three processes.
 sys.path.append(str(Path(__file__).resolve().parent.parent))
 import camwall_config            # noqa: E402
@@ -128,7 +134,7 @@ SIZES = ["small", "medium", "large"]
 
 PAGES = {"": "index.html", "admin": "index.html", "d": "view.html", "edit": "edit.html",
          "popups": "popups.html", "device": "device.html", "cameras": "cameras.html",
-         "settings": "settings.html", "login": "login.html", "sounds": "sounds.html"}
+         "settings": "settings.html", "login": "login.html", "sounds": "sounds.html", "health": "health.html"}
 OPEN_PAGES = {"d", "device", "login", "static"}   # wall screens and the login page
 RING_ACTIONS = {"login": ("email", "password"), "2fa": ("code",), "logout": ()}
 VERSION = "2026.12"
@@ -151,8 +157,24 @@ def load_server_id():
     return sid
 
 
-def log(msg):
+_SECRET_URL = re.compile(r"\b([a-z][a-z0-9+.-]{1,9}://)[^/\s@]+@", re.I)
+_SECRET_KV = re.compile(r"(?i)\b(password|passwd|token|secret|key|ticket)(\s*[=:]\s*)([^\s&\"',;}]+)")
+WEB_LOG = []          # last 400 lines of this process's own log (redacted), for /api/logs
+WEB_LOG_LOCK = threading.Lock()
+
+
+def redact_text(s):
+    s = _SECRET_URL.sub(r"***@", "" if s is None else str(s))
+    return _SECRET_KV.sub(lambda m: m.group(1) + m.group(2) + "***", s)
+
+
+def log(msg, level="INFO"):
     print(msg, file=sys.stderr, flush=True)
+    with WEB_LOG_LOCK:
+        WEB_LOG.append({"t": round(time.time(), 3), "src": "web",
+                        "level": "WARNING" if re.search(r"(?i)\b(error|fail|cannot|unreadable)", str(msg)) else level,
+                        "msg": redact_text(msg)[:2000]})
+        del WEB_LOG[:-400]
 
 
 def load_config():
@@ -229,7 +251,7 @@ _streamer_lock = threading.Lock()
 def streamer_cameras():
     """Camera list from the streamer's /cameras (cached 10 s), or None."""
     with _streamer_lock:
-        if time.monotonic() - _streamer_cache["at"] < 10:
+        if time.monotonic() - _streamer_cache["at"] < 3:
             return _streamer_cache["cams"]
         cams = None
         try:
@@ -257,9 +279,16 @@ def merged_cameras(cfg):
             except ValueError:
                 pass
         entry = {"id": c["id"], "name": str(c.get("name") or c["id"])}
-        for k in ("kind", "on_demand", "has_snapshot", "state", "battery", "fps"):
+        for k in ("kind", "on_demand", "has_snapshot", "state", "battery", "fps",
+                  "error", "failures", "last_error_at", "retry_in", "stage", "still_at", "still_source"):
             if k in c:
                 entry[k] = c[k]
+        if isinstance(entry.get("error"), str):
+            entry["error"] = redact_text(entry["error"])[:300]
+        r = c.get("ring")
+        if isinstance(r, dict):
+            entry["ring"] = {k: r.get(k) for k in ("device_id", "sources", "source", "always_on", "battery_level",
+                                                    "wifi_rssi", "model", "fallback")}
         out.append(entry)
         seen.add(c["id"])
     for c in SETTINGS.get()["cameras"]:  # the streamer may be down: still list our own cameras
@@ -1224,6 +1253,121 @@ def mqtt_status():
     return {"enabled": False, "connected": False, "last_error": ""}
 
 
+# ------------------------------------------------------------------ error shape
+# Every JSON error answer carries {"error", "code", "message", "hint"}: "error"
+# (= message) for older clients, a stable machine "code", a full sentence and,
+# when there is one, what to do about it. Never null/undefined/bare "error".
+STATUS_CODES = {400: "bad_request", 401: "login_required", 403: "forbidden", 404: "not_found",
+                409: "conflict", 413: "too_large", 429: "rate_limited", 500: "server_error",
+                502: "streamer_unavailable", 503: "unavailable", 504: "timeout"}
+ERROR_HINTS = [
+    (re.compile(r"streaming service (is not running|not running)|streamer.*(not running|unavailable)", re.I),
+     "streamer_unavailable", "It restarts on its own within a few seconds. If this keeps happening, "
+                             "check Settings > Diagnostics."),
+    (re.compile(r"did not answer in time|timed? ?out", re.I), "timeout",
+     "The device or service is slow or unreachable; try again in a moment."),
+    (re.compile(r"does not support that yet", re.I), "not_supported",
+     "Restart camwall so the streaming service runs the same version as the web service."),
+    (re.compile(r"login required|sign in", re.I), "login_required", "Sign in again."),
+    (re.compile(r"too large|larger than", re.I), "too_large", "Use a smaller file or shorter text."),
+    (re.compile(r"bad json|must be (a )?JSON", re.I), "bad_request",
+     "Reload the page; the request was malformed."),
+    (re.compile(r"wrong username or password|401|unauthori[sz]ed", re.I), "auth_failed",
+     "Check the user name and password."),
+]
+
+
+def api_error(message, code=None, hint=None, status=400, **extra):
+    """An error answer body; send with Handler.send_json(api_error(...), status)."""
+    message = str(message or "").strip() or f"The request failed (HTTP {status})."
+    out = dict(extra, error=message, message=message, code=code or STATUS_CODES.get(status, "failed"))
+    if hint:
+        out["hint"] = hint
+    return error_shape(out, status)
+
+
+def error_shape(obj, status=200):
+    """Fill in code/message/hint for any answer that is an error. Leaves other
+    answers untouched."""
+    if not isinstance(obj, dict) or (status < 400 and not obj.get("error")):
+        return obj
+    raw = obj.get("message") or obj.get("error")
+    if not isinstance(raw, str) or not raw.strip() or raw.strip().lower() in ("error", "null", "none", "undefined",
+                                                                              "failed"):
+        raw = f"The request failed (HTTP {status})." if status >= 400 else "The action failed."
+    msg = raw.strip()
+    msg = msg[0].upper() + msg[1:]
+    out = dict(obj, error=msg, message=msg)
+    code, hint = obj.get("code"), obj.get("hint")
+    for rx, c, h in ERROR_HINTS:
+        if rx.search(msg):
+            code = code or c
+            hint = hint or h
+            break
+    out["code"] = code or STATUS_CODES.get(status, "failed")
+    if hint:
+        out["hint"] = hint
+    return out
+
+
+# ------------------------------------------------------------------ static files
+# Text assets are kept compressed in memory with a content ETag; HTML pages get
+# their /static/ references stamped with ?v=<hash> so assets can be cached for
+# good (a changed file gets a new URL), while pages themselves revalidate.
+_static_cache = {}
+_static_lock = threading.Lock()
+_STATIC_REF = re.compile(r'((?:src|href)="/static/)([A-Za-z0-9_.-]+)(")')
+COMPRESSIBLE = ("text/", "application/javascript", "application/json", "image/svg+xml")
+
+
+def static_entry(path):
+    """(body, gzip_body_or_None, etag, ctype) for a file, cached by mtime/size."""
+    import gzip
+    import hashlib
+    st = path.stat()
+    key = str(path)
+    with _static_lock:
+        hit = _static_cache.get(key)
+    if hit and hit[0] == (st.st_mtime_ns, st.st_size):
+        if path.suffix != ".html" or hit[2] == _html_stamp():
+            return hit[1]
+    body = path.read_bytes()
+    ctype = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+    if path.suffix == ".js":
+        ctype = "application/javascript"
+    stamp = None
+    if path.suffix == ".html":
+        stamp = _html_stamp()
+        body = _STATIC_REF.sub(lambda m: f"{m.group(1)}{m.group(2)}?v={_asset_version(m.group(2))}{m.group(3)}",
+                               body.decode("utf-8")).encode("utf-8")
+    if ctype.startswith("text/") or ctype.endswith("javascript"):
+        ctype += "; charset=utf-8"
+    etag = '"' + hashlib.sha1(body).hexdigest()[:16] + '"'
+    gz = None
+    if len(body) > 1024 and ctype.startswith(COMPRESSIBLE):
+        gz = gzip.compress(body, 6, mtime=0)
+    entry = (body, gz, etag, ctype)
+    with _static_lock:
+        _static_cache[key] = ((st.st_mtime_ns, st.st_size), entry, stamp)
+    return entry
+
+
+def _asset_version(name):
+    p = STATIC / name
+    try:
+        return static_entry(p)[2].strip('"')[:10] if p.is_file() else "0"
+    except OSError:
+        return "0"
+
+
+def _html_stamp():
+    """Changes when any non-HTML static file changes (pages then re-stamp)."""
+    try:
+        return max((f.stat().st_mtime_ns for f in STATIC.iterdir() if f.suffix != ".html"), default=0)
+    except OSError:
+        return 0
+
+
 # ------------------------------------------------------------------ access rules
 def route_access(method, p):
     """'open' (wall screens, Home Assistant), 'trigger' (open unless the
@@ -1260,6 +1404,8 @@ def route_access(method, p):
             return "open"
         if len(r) == 3 and r[0] == "cameras" and r[2] == "aspect":
             return "open"
+        if r == ["health", "screen"]:
+            return "open"          # wall screens report their playback statistics
         if len(r) == 4 and r[0] == "audio" and r[1] == "players" and r[3] == "report":
             return "open"
     return "admin"
@@ -1282,6 +1428,175 @@ def notify_streamer_reload():
     threading.Thread(target=go, daemon=True).start()
 
 
+# ------------------------------------------------------------------ diagnostics
+SCREENS = screenstats.ScreenStats()
+CAM_ACTIONS = {"retry", "stop", "wake", "test", "snapshot", "control", "device"}
+_health_cache = {"at": 0.0, "data": None}
+_health_lock = threading.Lock()
+_selftest_lock = threading.Lock()
+NOT_SUPPORTED = "this streaming service version does not support that yet"
+
+
+def streamer_call(method, path, body=None, timeout=5.0, limit=1024 * 1024):
+    """(status, dict) from the streamer's internal API; never raises."""
+    data = None if body is None else json.dumps(body).encode()
+    hdrs = {"Content-Type": "application/json"} if data is not None else {}
+    req = urllib.request.Request(streamer_url(path), data=data, method=method, headers=hdrs)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as res:
+            status, raw = res.status, res.read(limit)
+    except urllib.error.HTTPError as e:
+        status, raw = e.code, e.read(limit)
+        e.close()
+    except socket.timeout:
+        return 504, {"error": "the streaming service did not answer in time"}
+    except (urllib.error.URLError, OSError, ValueError):
+        return 502, {"error": "the streaming service is not running (it may be restarting)"}
+    try:
+        out = json.loads(raw or b"{}")
+    except ValueError:
+        return (404, {"error": NOT_SUPPORTED}) if status == 404 else \
+            (502, {"error": "unexpected answer from the streaming service"})
+    if not isinstance(out, dict):
+        out = {"data": out}
+    if status == 404 and out.get("error") == "not found":
+        out = {"error": NOT_SUPPORTED}
+    return status, out
+
+
+def camera_action(cam_id, action, body=None):
+    """retry | stop | wake | test | snapshot | control | device (admin UI and Home Assistant)."""
+    if not CAMERA_ID.match(str(cam_id)) or action not in CAM_ACTIONS:
+        return {"error": "unknown camera or action"}
+    slow = action in ("snapshot", "control", "device")
+    _, out = streamer_call("POST", f"/cameras/{cam_id}/{action}", body if body is not None else {},
+                           timeout=60 if slow else 8)
+    _streamer_cache["at"] = 0.0     # the next /api/config shows the new state
+    if "error" not in out:
+        log(f"camera {cam_id}: {action} requested")
+    return out
+
+
+def compose_health():
+    """GET /api/health: the streamer's numbers + wall screens + verdicts (cached 2 s)."""
+    with _health_lock:
+        if _health_cache["data"] is not None and time.monotonic() - _health_cache["at"] < 2:
+            return _health_cache["data"]
+    status, h = streamer_call("GET", "/health", timeout=3, limit=4 * 1024 * 1024)
+    available = status == 200 and isinstance(h.get("system"), dict)
+    err = h.get("error")
+    if not available:
+        h = {}
+    server = {"uptime_s": h.get("uptime_s"), "versions": dict(h.get("versions") or {}, web=VERSION),
+              "system": h.get("system") or {}, "encoder": h.get("encoder") or {},
+              "history": h.get("history") or {}, "video": h.get("video"), "why": h.get("why")}
+    cams = h.get("cameras") if isinstance(h.get("cameras"), dict) else {}
+    listed = streamer_cameras() or []
+    for c in listed:                        # age and source of each camera's still
+        if isinstance(cams.get(c["id"]), dict):
+            cams[c["id"]]["still_at"], cams[c["id"]]["still_source"] = c.get("still_at"), c.get("still_source")
+    screens = SCREENS.snapshot()
+    try:
+        verdicts = list(verdict.diagnose(server, cams, screens))
+    except Exception as e:  # a rule bug must never break the page
+        log(f"health: verdict rules failed: {type(e).__name__}: {e}", "ERROR")
+        verdicts = []
+    if not available:
+        verdicts.insert(0, {"camera": None, "screen": None, "side": "server", "severity": "bad",
+                            "text": "The streaming service is not answering: " + str(err or "is it restarting?"),
+                            "evidence": []})
+    for c in listed:      # no ingest numbers (video not running): still list the camera and its still
+        if c["id"] not in cams:
+            cams[c["id"]] = {k: c.get(k) for k in ("id", "name", "kind", "state", "error", "still_at", "still_source")}
+    data = {"generated_at": time.time(), "available": available, "server": server, "cameras": cams,
+            "screens": screens, "verdicts": verdicts}
+    with _health_lock:
+        _health_cache.update(at=time.monotonic(), data=data)
+    return data
+
+
+def health_brief():
+    """{"cpu_pct", "gpu_pct"} for the Home Assistant sensors, or None."""
+    try:
+        sysd = compose_health()["server"]["system"]
+    except Exception:
+        return None
+    if not sysd:
+        return None
+    return {"cpu_pct": (sysd.get("host") or {}).get("cpu_pct"),
+            "gpu_pct": (sysd.get("gpu") or {}).get("busy_pct")}
+
+
+def recent_logs(camera=None, n=400, source="all"):
+    lines = []
+    if source in ("all", "streamer"):
+        q = f"/logs?n={int(n)}" + (f"&camera={camera}" if camera else "")
+        status, out = streamer_call("GET", q, timeout=3, limit=4 * 1024 * 1024)
+        if status == 200 and isinstance(out.get("lines"), list):
+            lines += out["lines"]
+        else:
+            lines.append({"t": time.time(), "src": "web", "level": "WARNING",
+                          "msg": "streamer log unavailable: " + str(out.get("error") or status)})
+    if source in ("all", "web"):
+        with WEB_LOG_LOCK:
+            own = list(WEB_LOG)
+        if camera:
+            own = [x for x in own if camera in x["msg"]]
+        lines += own
+    lines.sort(key=lambda x: x.get("t") or 0)
+    return lines[-int(n):]
+
+
+def run_selftest():
+    """streamer.py --selftest --no-e2e in a separate process: it builds and
+    frees its own test pipelines and does not touch the running cameras."""
+    if not _selftest_lock.acquire(blocking=False):
+        return {"error": "a self-test is already running"}
+    try:
+        import subprocess
+        script = ROOT.parent / "streamer" / "streamer.py"
+        if not script.exists():
+            return {"error": "the streamer is not installed next to the web service"}
+        try:
+            res = subprocess.run([sys.executable, str(script), "--selftest", "--no-e2e"], capture_output=True,
+                                 text=True, timeout=180, env=dict(os.environ, CAMWALL_DEBUG=""))
+        except subprocess.TimeoutExpired:
+            return {"error": "the self-test did not finish within 3 minutes"}
+        except OSError as e:
+            return {"error": f"cannot run the self-test: {e.strerror or e}"}
+        out = redact_text((res.stdout or "") + ("\n" + res.stderr if res.stderr else ""))
+        return {"rc": res.returncode, "ok": res.returncode == 0, "output": out[-64000:]}
+    finally:
+        _selftest_lock.release()
+
+
+def mqtt_test(params):
+    """POST /api/mqtt/test: try the values typed in the form (not yet saved).
+    An empty or masked password with an unchanged host/user means the saved one."""
+    import ha_mqtt
+    saved = SETTINGS.get().get("mqtt") or {}
+    host = str(params.get("host") or "").strip()
+    user = str(params.get("username") or "").strip()
+    pw = params.get("password")
+    if not isinstance(pw, str) or pw in ("", settings_mod.MASK):
+        same = host == str(saved.get("host") or "").strip() and user == str(saved.get("username") or "").strip()
+        pw = saved.get("password") or "" if same else ""
+    if len(host) > 253 or len(user) > 200 or len(pw) > 500:
+        return {"ok": False, "stage": "input", "code": "too_long", "error": "A field is too long."}
+    res = ha_mqtt.test_connection(host, params.get("port") or 1883, user, pw, timeout=5.0)
+    log(f"mqtt: test connection to {host or '?'}: {res['code']}")
+    return res
+
+
+def debug_report():
+    """Everything useful for remote help, secrets masked."""
+    _, st = streamer_call("GET", "/settings/status", timeout=3)
+    return {"generated_at": time.time(), "versions": {"web": VERSION, "python": sys.version.split()[0]},
+            "health": compose_health(), "logs": recent_logs(n=400),
+            "settings": settings_mod.redact(SETTINGS.get()), "settings_status": st,
+            "ring": streamer_call("GET", "/ring/status", timeout=3)[1]}
+
+
 SETTINGS.hooks.append(notify_streamer_reload)
 SETTINGS.hooks.append(lambda: (_streamer_cache.update(at=0.0), emit()))
 
@@ -1297,7 +1612,7 @@ class Handler(BaseHTTPRequestHandler):
         super().log_message(fmt, *args)
 
     def send_json(self, obj, status=200):
-        body = json.dumps(obj).encode()
+        body = json.dumps(error_shape(obj, status)).encode()
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
@@ -1306,19 +1621,35 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def send_file(self, path):
+        """Static file or page: ETag + 304, gzip when accepted, and long-lived
+        caching for versioned (?v=) asset URLs."""
         try:
-            body = path.read_bytes()
+            body, gz, etag, ctype = static_entry(path)
         except OSError:
             return self.send_json({"error": "not found"}, 404)
-        ctype = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
-        if ctype.startswith("text/") or ctype.endswith("javascript"):
-            ctype += "; charset=utf-8"
+        versioned = "v=" in (self.path.split("?", 1)[1] if "?" in self.path else "")
+        cache = "public, max-age=31536000, immutable" if versioned and path.suffix != ".html" else "no-cache"
+        inm = self.headers.get("If-None-Match") or ""
+        if etag in [t.strip().removeprefix("W/") for t in inm.split(",")]:
+            self.send_response(304)
+            self.send_header("ETag", etag)
+            self.send_header("Cache-Control", cache)
+            self.end_headers()
+            return
+        use_gz = gz is not None and "gzip" in (self.headers.get("Accept-Encoding") or "").lower()
+        out = gz if use_gz else body
         self.send_response(200)
         self.send_header("Content-Type", ctype)
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Content-Length", str(len(out)))
+        self.send_header("Cache-Control", cache)
+        self.send_header("ETag", etag)
+        if gz is not None:
+            self.send_header("Vary", "Accept-Encoding")
+        if use_gz:
+            self.send_header("Content-Encoding", "gzip")
         self.end_headers()
-        self.wfile.write(body)
+        if self.command != "HEAD":
+            self.wfile.write(out)
 
     def parts(self):
         return [p for p in self.path.split("?", 1)[0].split("/") if p]
@@ -1495,6 +1826,29 @@ class Handler(BaseHTTPRequestHandler):
             return self.snapshot(p[2])
         if p == ["api", "ring", "status"]:
             return self.ring_status()
+        if p == ["api", "ring", "discovered"]:
+            status, out = streamer_call("GET", "/ring/discovered", timeout=3)
+            return self.send_json(out, 200 if status == 200 else 502)
+        if len(p) == 4 and p[:2] == ["api", "cameras"] and p[3] in ("stats", "test", "device"):
+            if not CAMERA_ID.match(p[2]):
+                return self.send_json({"error": "bad camera id"}, 400)
+            status, out = streamer_call("GET", f"/cameras/{p[2]}/{p[3]}", timeout=45 if p[3] == "device" else 4)
+            return self.send_json(out, 200 if status == 200 else 502)
+        if p == ["api", "logs"]:
+            q = self.query()
+            cam = q.get("camera") or None
+            if cam and not CAMERA_ID.match(cam):
+                return self.send_json({"error": "bad camera id"}, 400)
+            try:
+                n = max(1, min(int(q.get("n") or 400), 2000))
+            except ValueError:
+                n = 400
+            src = q.get("source") if q.get("source") in ("all", "web", "streamer") else "all"
+            return self.send_json({"lines": recent_logs(cam, n, src)})
+        if p == ["api", "health"]:
+            return self.send_json(compose_health())
+        if p == ["api", "debug-report"]:
+            return self.send_json(debug_report())
         if p == ["api", "popups"]:
             return self.send_json(POPUPS.listing())
         if len(p) == 3 and p[1] == "popups":
@@ -1860,6 +2214,37 @@ class Handler(BaseHTTPRequestHandler):
             return
         if p == ["api", "cameras", "probe"]:
             return self.camera_probe()
+        if p == ["api", "cameras", "snapshot-test"]:
+            return self.snapshot_test()
+        if p == ["api", "health", "screen"]:
+            body = self.read_body(16 * 1024)
+            if body is None:
+                return
+            try:
+                data = json.loads(body or b"{}")
+                if not isinstance(data, dict):
+                    raise ValueError("body must be a JSON object")
+                return self.send_json(SCREENS.report(data, self.client_address[0]))
+            except ValueError as e:
+                return self.send_json({"error": str(e)[:200]}, 400)
+        if p == ["api", "selftest"]:
+            return self.send_json(run_selftest())
+        if p == ["api", "mqtt", "test"]:
+            params = self.params()
+            if params is None:
+                return
+            res = mqtt_test(params)
+            return self.send_json(res, 200 if res.get("ok") or res.get("stage") != "input" else 400)
+        if len(p) == 4 and p[:2] == ["api", "cameras"] and p[3] in CAM_ACTIONS:
+            if not CAMERA_ID.match(p[2]):
+                return self.send_json({"error": "bad camera id"}, 400)
+            params = self.params()
+            if params is None:
+                return
+            body = None
+            if p[3] == "control":
+                body = {"what": params.get("what"), "on": params.get("on")}
+            return self.send_json(camera_action(p[2], p[3], body))
         if p == ["api", "idle-check"]:
             # Admin only (route_access): the server fetches a user-supplied URL. By design an
             # admin-only LAN tool; private addresses stay allowed (idle pages live on the LAN).
@@ -2121,23 +2506,62 @@ class Handler(BaseHTTPRequestHandler):
         self.send_json(out)
 
     # ------------------------------------------------------------- streamer proxies
+    def snapshot_test(self):
+        """Admin "Test" for a camera's HTTP snapshot address. Stored
+        passwords (*** in the form) are filled in here; nothing secret goes
+        back to the browser."""
+        params = self.params()
+        if params is None:
+            return
+        cid = params.get("id") if isinstance(params.get("id"), str) else ""
+        url = params.get("url") if isinstance(params.get("url"), str) else ""
+        snap = settings_mod.normalize_snapshot_url(params.get("snapshot_url") or "")
+        if not isinstance(snap, str) or not snap or not settings_mod.valid_snapshot_url(snap):
+            return self.send_json({"ok": False, "error": 'enter an http:// snapshot address, or "reolink"'})
+        prev = next((c for c in SETTINGS.get()["cameras"] if c["id"] == cid), None) or {}
+        merged = settings_mod.merge_secrets({"cameras": [{"id": cid, "url": url or prev.get("url", ""),
+                                                          "snapshot_url": snap}]}, SETTINGS.get())
+        c = merged["cameras"][0]
+        c["url"] = settings_mod.normalize_url(c.get("url") or "")
+        status, out = streamer_call("POST", "/stills/test", {"id": cid, "url": c["url"],
+                                                              "snapshot_url": c["snapshot_url"]}, timeout=20)
+        res = {k: out.get(k) for k in ("ok", "bytes", "width", "height", "ms", "error") if k in out}
+        if status == 404:
+            res = {"ok": False, "error": "the streaming service does not support snapshot tests yet"}
+        if isinstance(res.get("error"), str):
+            res["error"] = redact_text(res["error"])[:300]
+        res.setdefault("ok", False)
+        if res["ok"]:
+            _streamer_cache["at"] = 0.0
+        self.send_json(res)
+
     def snapshot(self, cid):
-        """Latest still of a camera (shown while its video is not playing)."""
+        """Latest still of a camera (shown under its video, and instead of
+        it whenever video is not playing). Cheap to revalidate (ETag)."""
         if not CAMERA_ID.match(cid):
             return self.send_json({"error": "bad camera id"}, 400)
         headers = {}
-        if self.headers.get("If-Modified-Since"):
-            headers["If-Modified-Since"] = self.headers["If-Modified-Since"]
-        req = urllib.request.Request(streamer_url("/snapshot/" + cid), headers=headers)
+        for h in ("If-Modified-Since", "If-None-Match"):
+            if self.headers.get(h):
+                headers[h] = self.headers[h][:200]
+        q = self.query()
+        path = "/snapshot/" + cid
+        if (q.get("w") or "").isdigit():
+            path += "?w=" + str(min(int(q["w"]), 4096))
+        req = urllib.request.Request(streamer_url(path), headers=headers)
         try:
             res = urllib.request.urlopen(req, timeout=4)
         except urllib.error.HTTPError as e:
-            e.close()
             if e.code == 304:
                 self.send_response(304)
-                self.send_header("Cache-Control", "private, max-age=10")
+                for h in ("ETag", "Last-Modified", "X-Still-At", "X-Still-Source"):
+                    if e.headers.get(h):
+                        self.send_header(h, e.headers[h])
+                self.send_header("Cache-Control", "private, max-age=5")
                 self.end_headers()
+                e.close()
                 return
+            e.close()
             return self.send_json({"error": "no snapshot"}, 404)
         except (urllib.error.URLError, OSError, ValueError):
             return self.send_json({"error": "streamer unreachable"}, 502)
@@ -2149,9 +2573,11 @@ class Handler(BaseHTTPRequestHandler):
             self.send_response(200)
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(body)))
-            self.send_header("Cache-Control", "private, max-age=10")
-            if res.headers.get("Last-Modified"):
-                self.send_header("Last-Modified", res.headers["Last-Modified"])
+            self.send_header("Cache-Control", "private, max-age=5")
+            for h in ("Last-Modified", "ETag", "X-Still-At", "X-Still-Source", "X-Still-Scaled"):
+                if res.headers.get(h):
+                    self.send_header(h, res.headers[h])
+            self.send_header("Access-Control-Expose-Headers", "X-Still-At, X-Still-Source")
             self.end_headers()
             self.wfile.write(body)
 

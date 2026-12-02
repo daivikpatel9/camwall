@@ -42,9 +42,12 @@ import policy  # noqa: E402
 import demand  # noqa: E402
 from api import Api  # noqa: E402
 from catalog import redact  # noqa: E402,F401  (re-exported; used below)
+import diag  # noqa: E402
+import logbuffer  # noqa: E402
 from manager import Manager  # noqa: E402
 import probe as probe_mod  # noqa: E402
 import settings as settings_mod  # noqa: E402
+import stills  # noqa: E402
 # camwall_config.py sits next to entrypoint.py (/app in the image), shared by all three processes.
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import camwall_config  # noqa: E402
@@ -56,6 +59,30 @@ log = logging.getLogger("camwall")
 ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 HINT_LIVE = 330.0       # wall pages re-post their size hints every 5 minutes
 SESSION_MIN = 60.0      # an on-demand stream that ran this long and then ends was a session limit
+RING_SESSION = 600.0    # Ring ends a live view after about 10 minutes; camwall reconnects at once
+TEST_SECONDS = 75       # a live-view test gives up after this long
+WAKE_HOLD = 60          # "Wake now" keeps an on-demand camera running this long without a viewer
+BOOT_WALL = time.time()
+RING_TEST_STAGES = ("Ring account", "Live view requested", "Answer from Ring", "ICE connected",
+                    "First video frame", "Stream details")
+RTSP_TEST_STAGES = ("Connect", "First video frame", "Stream details")
+
+
+def split_credentials(url: str):
+    """rtsp://user:pass@host/path -> ("rtsp://host/path", user, password),
+    user and password percent-decoded exactly once. rtspsrc then gets them as
+    user-id / user-pw, so special characters never depend on its URL parser."""
+    from urllib.parse import unquote, urlsplit, urlunsplit
+    try:
+        u = urlsplit(url)
+    except ValueError:
+        return url, None, None
+    if "@" not in (u.netloc or ""):
+        return url, None, None
+    userinfo, hostport = u.netloc.rsplit("@", 1)
+    user, _, pw = userinfo.partition(":")
+    clean = urlunsplit((u.scheme, hostport, u.path, u.query, u.fragment))
+    return clean, unquote(user) or None, unquote(pw) if pw else None
 
 DEFAULT_ENCODER = {"va": "vah264lpenc", "software": "x264enc"}
 
@@ -399,7 +426,7 @@ def entry_cfg(e) -> dict:
     """catalog.Entry -> the per-camera dict Camera uses."""
     return {"id": e.id, "name": e.name, "kind": e.kind, "on_demand": e.on_demand, "url": e.url,
             "codec": e.codec, "max_bitrate": e.max_bitrate, "fps": e.fps, "idle_stop": e.idle_stop,
-            "device_id": e.device_id}
+            "device_id": e.device_id, "battery": e.battery}
 
 
 class Camera:
@@ -425,15 +452,121 @@ class Camera:
         self.rtc_sid = None       # Ring direct: live-view session id
         self.rtc_pending = []     # local ICE candidates gathered before the session id
         self.rtc_depay = None
+        # diagnostics
+        self.error = None         # last failure reason (humanized, redacted); None once live
+        self.last_error_at = None
+        self.retry_at = None      # monotonic time of the next automatic retry
+        self.restarts = 0
+        self.blocked_until = None  # battery protection: no wake before this (monotonic)
+        self.stage = None
+        self.stats = diag.FrameStats()
+        self.codec = None
+        self.wake_s = None
+        self.ice = None           # {"local", "remote", "state"} (Ring direct)
+        self.rtp = None           # {"lost", "jitter_ms", "late"}
+        self.encoders = {}        # peer -> {"name", "frames", "fps", "mark"}
+        self.test = None          # live-view test state (see test_begin)
+        self.decode_errors = 0
+        self.limiter = diag.WakeLimiter() if self.kind == "ring" and cfg.get("battery") else None
+        self.still_valve = None   # live-frame sampler (valve -> jpegenc -> appsink), see _still_branch
+        self.still_caps = None
+        self.still_next = 0.0
 
     # ---- logging
     def log(self, level, msg, *args):
         log.log(level, f"[cam:{self.id}] " + msg, *args)
 
+    @property
+    def battery(self) -> bool:
+        return bool(self.cfg.get("battery"))
+
     def api_state(self) -> str:
         if self.pipeline is None:
-            return "error" if self.restart_timer else "idle"
-        return "live" if self.last_buffer else "starting"
+            if self.restart_timer or (self.blocked_until and self.blocked_until > time.monotonic()):
+                return "error"
+            return "idle"
+        if self.last_buffer:
+            return "live"
+        return "waking" if self.kind == "ring" and self.battery else "starting"
+
+    def detail(self) -> dict:
+        """error / failures / last_error_at / retry_in / stage for GET /cameras."""
+        now = time.monotonic()
+        st = self.api_state()
+        retry = None
+        if st == "error":
+            at = self.retry_at if self.restart_timer else self.blocked_until
+            retry = max(0, int(round(at - now))) if at else None
+        stage = self.stage if st in ("starting", "waking") else ("live" if st == "live" else None)
+        return {"error": self.error, "failures": self.failures, "last_error_at": self.last_error_at,
+                "retry_in": retry, "stage": stage, "state": st}
+
+    def set_error(self, reason: str) -> str:
+        msg = diag.humanize(reason, self.kind, self.battery)
+        self.error, self.last_error_at = msg, time.time()
+        return msg
+
+    # ---- live-view test (admin "Test live view")
+    def test_begin(self):
+        names = RING_TEST_STAGES if self.kind == "ring" else RTSP_TEST_STAGES
+        self.test = {"running": True, "started_at": time.time(), "t0": time.monotonic(),
+                     "stages": [{"name": n, "ok": None, "ms": None, "detail": ""} for n in names], "result": None}
+        if self.last_buffer and self.pipeline is not None:
+            for s in self.test["stages"]:
+                s.update(ok=True, ms=0, detail="already live")
+            self._test_finish(True)
+            return
+        if self.kind == "ring":
+            d = self.app.manager.direct
+            why = d.is_ready(self.id) if d else "direct Ring is off"
+            if why:
+                self.test_mark("Ring account", False, self.set_error(why))
+                return
+            self.test_mark("Ring account", True, "signed in, camera found")
+
+    def test_mark(self, name, ok, detail=""):
+        t = self.test
+        if not t or not t["running"]:
+            return
+        ms = int((time.monotonic() - t["t0"]) * 1000)
+        for s in t["stages"]:
+            if s["name"] == name:
+                if s["ok"] is None:
+                    s.update(ok=ok, ms=ms, detail=redact(detail) if "://" in str(detail) else str(detail))
+                break
+            if ok and s["ok"] is None:      # a later stage passed: the earlier ones did too
+                s.update(ok=True, ms=ms)
+        if ok is False:
+            self._test_finish(False, detail)
+        elif name == t["stages"][-1]["name"]:
+            self._test_finish(True)
+
+    def test_fail(self, reason):
+        t = self.test
+        if not t or not t["running"]:
+            return
+        for s in t["stages"]:
+            if s["ok"] is None:
+                self.test_mark(s["name"], False, reason)
+                return
+
+    def _test_finish(self, ok, error=None):
+        t = self.test
+        t["running"] = False
+        src = self.src or (None, None, None)
+        t["result"] = {"ok": ok, "codec": self.codec, "width": src[0], "height": src[1],
+                       "fps": float(src[2]) if src[2] else None, "error": None if ok else error}
+
+    def test_timeout(self, t):
+        if self.test is t and t["running"]:
+            self.test_fail(f"no progress within {TEST_SECONDS} s")
+        return False
+
+    def test_view(self) -> dict:
+        t = self.test
+        if not t:
+            return {"running": False, "started_at": None, "stages": [], "result": None}
+        return {k: t[k] for k in ("running", "started_at", "stages", "result")}
 
     def consumer_count(self) -> int:
         with self.lock:
@@ -453,14 +586,24 @@ class Camera:
         gen = self.gen
         p = Gst.Pipeline.new(f"cam-{self.id}")
 
+        self.stats.reset()
+        self.codec, self.ice, self.rtp, self.encoders = None, None, None, {}
         if self.kind == "ring":
-            self.log(logging.INFO, "starting: requesting a live view from Ring")
+            self.log(logging.INFO, "starting: requesting a live view from Ring%s",
+                     " (battery camera: waking it can take 5-15 s)" if self.battery else "")
+            self.stage = "waking camera" if self.battery else "requesting live view"
             src = self._make_ring_webrtcbin(gen)
         else:
             what = "ring-mqtt RTSP" if self.kind == "ring-mqtt" else "url"
             self.log(logging.INFO, "starting, %s %s", what, redact(self.cfg["url"]))
+            self.stage = "connecting"
             src = Gst.ElementFactory.make("rtspsrc", "src")
-            src.set_property("location", self.cfg["url"])
+            location, user, pw = split_credentials(self.cfg["url"])
+            src.set_property("location", location)
+            if user is not None:
+                src.set_property("user-id", user)
+            if pw is not None:
+                src.set_property("user-pw", pw)
             Gst.util_set_object_arg(src, "protocols", "tcp")
             src.set_property("latency", enc["rtsp_latency_ms"])
             src.set_property("tcp-timeout", 10_000_000)   # µs
@@ -481,6 +624,7 @@ class Camera:
             raise RuntimeError("could not link queue to webrtcsink")
         q.get_static_pad("sink").add_probe(
             Gst.PadProbeType.BUFFER | Gst.PadProbeType.EVENT_DOWNSTREAM, self._probe)
+        q.get_static_pad("src").add_probe(Gst.PadProbeType.BUFFER, self._probe_out)
 
         bus = p.get_bus()
         bus.add_signal_watch()
@@ -494,6 +638,8 @@ class Camera:
         if p.set_state(Gst.State.PLAYING) == Gst.StateChangeReturn.FAILURE:
             self.schedule_restart("could not start the pipeline")
             return
+        if self.limiter is not None:
+            self.limiter.started()
         if self.kind == "ring":
             # Like ring-client-api (used by ring-mqtt): ask Ring for a key frame
             # every 4 s; the first one is what lets decoding start.
@@ -501,7 +647,13 @@ class Camera:
 
     # ---- Ring live view (direct): webrtcbin as the receiving peer
     #
-    # Offer: recvonly audio (Opus) + recvonly video (H.264), trickle ICE.
+    # Offer: recvonly audio (Opus) + recvonly video (H.264), trickle ICE,
+    # NO bundling (bundle-policy none), like ring-client-api (bundlePolicy
+    # "disable"). With max-bundle, webrtcbin marks every m-line after the
+    # first "a=bundle-only" with port 0 (RFC 8843); a peer that does not
+    # implement bundle-only reads port 0 as "rejected", i.e. Ring would
+    # drop the video m-line. Recvonly audio is what Home Assistant's browser
+    # offers too (ring-client-api offers sendrecv only for two-way talk).
     # python-ring-doorbell sends the offer to Ring over its signalling
     # websocket and calls back with Ring's answer and ICE candidates
     # (ringdirect.py, Ring thread -> GLib.idle_add -> here). Audio is
@@ -515,7 +667,7 @@ class Camera:
 
     def _make_ring_webrtcbin(self, gen):
         wb = Gst.ElementFactory.make("webrtcbin", "ring")
-        wb.set_property("bundle-policy", GstWebRTC.WebRTCBundlePolicy.MAX_BUNDLE)
+        wb.set_property("bundle-policy", GstWebRTC.WebRTCBundlePolicy.NONE)
         stun = self.app.cfg["ring"].get("stun_server")
         if stun:
             wb.set_property("stun-server", stun)
@@ -569,6 +721,9 @@ class Camera:
     def _rtc_local_candidate_main(self, mline, cand, gen):
         if gen != self.gen or self.pipeline is None:
             return False
+        t = diag.candidate_type(cand)
+        if t:
+            self.ice = dict(self.ice or {}, local_seen=sorted(set((self.ice or {}).get("local_seen", [])) | {t}))
         if self.rtc_sid:
             self.app.manager.direct.webrtc_candidate(self.rtc_sid, cand, int(mline))
         else:
@@ -578,18 +733,31 @@ class Camera:
     def _rtc_from_ring(self, kind, data, gen):
         if gen != self.gen or self.pipeline is None or self.rtc is None:
             return False
-        if kind == "answer":
+        if kind == "sent":
+            self.stage = "waiting for Ring" + (" (waking camera)" if self.battery else "")
+            self.test_mark("Live view requested", True, "ticket fetched, offer sent to Ring")
+        elif kind == "answer":
             _res, msg = GstSdp.SDPMessage.new()
             GstSdp.sdp_message_parse_buffer(bytes(data.encode()), msg)
             desc = GstWebRTC.WebRTCSessionDescription.new(GstWebRTC.WebRTCSDPType.ANSWER, msg)
             self.rtc.emit("set-remote-description", desc, None)
+            video = re.search(r"(?m)^m=video (\d+)", data)
+            if video and video.group(1) == "0":
+                self.log(logging.WARNING, "Ring's answer rejects the video section (port 0)")
             self.log(logging.INFO, "Ring answered; connecting")
+            self.stage = "connecting to Ring"
+            self.test_mark("Answer from Ring", True,
+                           "video " + ("rejected (port 0)" if video and video.group(1) == "0" else "accepted"))
         elif kind == "candidate":
             cand, mline = data
             if cand:
                 self.rtc.emit("add-ice-candidate", int(mline), cand)
+                t = diag.candidate_type(cand)
+                if t:
+                    self.ice = dict(self.ice or {}, remote_seen=sorted(set((self.ice or {}).get("remote_seen", [])) | {t}))
         elif kind == "closed":
-            self._session_over(f"Ring closed the live view ({data})")
+            self.test_fail(str(data))
+            self._session_over(str(data))
         else:
             self.schedule_restart(str(data))
         return False
@@ -607,6 +775,15 @@ class Camera:
         if st == GstWebRTC.WebRTCICEConnectionState.FAILED:
             GLib.idle_add(self._rtc_fail, gen, "WebRTC connection to Ring failed (ICE). Outgoing UDP "
                           "blocked? See README, Ring cameras")
+        elif st in (GstWebRTC.WebRTCICEConnectionState.CONNECTED, GstWebRTC.WebRTCICEConnectionState.COMPLETED):
+            GLib.idle_add(self._rtc_connected, gen)
+
+    def _rtc_connected(self, gen):
+        if gen == self.gen and self.pipeline is not None:
+            self.ice = dict(self.ice or {}, state="connected")
+            self.stage = "waiting for video" + (" (camera waking)" if self.battery else "")
+            self.test_mark("ICE connected", True, "media path to Ring is up")
+        return False
 
     def _rtc_pad_added(self, wb, pad):
         if pad.get_direction() != Gst.PadDirection.SRC:
@@ -683,6 +860,7 @@ class Camera:
         self.gen += 1             # orphan any callbacks still on their way
         sid, self.rtc_sid = self.rtc_sid, None
         self.rtc, self.rtc_depay, self.rtc_pending = None, None, []
+        self.still_valve, self.still_caps, self.still_next = None, None, 0.0
         if sid and self.app.manager.direct is not None:
             try:
                 self.app.manager.direct.webrtc_close(self.id, sid)
@@ -703,13 +881,20 @@ class Camera:
             p.set_state(Gst.State.NULL)
         self.last_buffer = 0.0
         self.healthy_since = None
+        self.stage = None
+        if self.limiter is not None:
+            self.limiter.stopped()
         self.state = "idle" if idle else "stopped"
 
     def schedule_restart(self, reason: str, delay: float | None = None, failure: bool = True):
         if self.restart_timer or self.app.stopping:
             return
+        reason = diag.redact_text(reason)
         if failure:
             self.failures += 1
+            msg = self.set_error(reason)
+            self.test_fail(msg)
+        self.restarts += 1
         if delay is None:
             delay = min(60, 2 ** min(self.failures, 6))
             if self.on_demand:
@@ -724,16 +909,35 @@ class Camera:
             self.ctl.hold(time.monotonic(), delay + 45)
         self.stop()
         self.state = f"waiting to restart ({reason})"
+        self.retry_at = time.monotonic() + delay
         self.restart_timer = GLib.timeout_add_seconds(delay, self._restart_cb)
+        if failure:
+            self.app.on_camera_failure(self)
 
     def _restart_cb(self):
         self.restart_timer = None
         try:
             self.start()
         except Exception as e:
-            self.log(logging.ERROR, "start failed: %s", e)
-            self.schedule_restart("start failed")
+            self.log(logging.ERROR, "start failed: %s", diag.redact_text(e))
+            self.schedule_restart(str(e) or "start failed")
         return False
+
+    def retry_now(self):
+        """Admin "Retry now": forget the backoff and start at once."""
+        if self.restart_timer:
+            GLib.source_remove(self.restart_timer)
+            self.restart_timer = None
+        self.failures = 0
+        self.blocked_until = None
+        if self.pipeline is not None:
+            self.stop()
+        if self.ctl is not None:
+            self.ctl.hold(time.monotonic(), WAKE_HOLD)
+            if not self.ctl.running:
+                self.app.demand_soon()       # START goes through the battery limiter
+                return
+        self.app._start(self)
 
     def watchdog(self, now: float):
         if self.pipeline is None or self.restart_timer:
@@ -746,9 +950,9 @@ class Camera:
                     why = ("ring-mqtt's RTSP server unreachable, wrong address/credentials, or Ring did "
                            "not start the stream")
                 elif self.kind == "ring":
-                    why = "Ring did not deliver video (see the Ring lines above)"
+                    why = "Ring did not deliver video (see the Ring lines above); reached: " + (self.stage or "?")
                 else:
-                    why = "camera offline, wrong URL/credentials, or decoder problem"
+                    why = "camera offline, wrong URL/credentials, or decoder problem; reached: " + (self.stage or "?")
                 self.schedule_restart(f"no video within {int(now - self.started_at)} s ({why})")
             return
         if now - self.last_buffer > stall:
@@ -783,7 +987,14 @@ class Camera:
         if self.cfg["codec"] not in ("auto", codec):
             self.log(logging.WARNING, "config says %s but the camera sends %s; using %s",
                      self.cfg["codec"], codec, codec)
+        GLib.idle_add(self._connected_main, codec, self.gen)
         self._link_decoder(pad, codec)
+
+    def _connected_main(self, codec, gen):
+        if gen == self.gen and self.pipeline is not None:
+            self.stage = "waiting for video"
+            self.test_mark("Connect", True, f"camera answered; it sends {codec.upper()}")
+        return False
 
     def _link_decoder(self, pad, codec, from_ring=False):
         va = self.app.cfg["encoder"]["mode"] == "va"
@@ -814,17 +1025,134 @@ class Camera:
             self.rtc_depay = depay
         for el in els:
             p.add(el)
+        tee = self._still_branch(p)
+        if tee is not None:
+            els.append(tee)
         for a, b in zip(els, els[1:] + [p.get_by_name("in")]):
             if not a.link(b):
                 # e.g. the VA decoder cannot output VAMemory: say so instead of
                 # waiting for the no-video watchdog
                 self.log(logging.ERROR, "cannot link %s to %s (try GPU memory hand-over off in "
                          "Settings > Video quality)", a.get_factory().get_name(), b.get_factory().get_name())
+        self.codec = codec
+        # encoded access units after the parser: incoming bitrate and key-frame interval
+        els[1].get_static_pad("src").add_probe(Gst.PadProbeType.BUFFER, self._probe_encoded)
         for el in els:
+            el.sync_state_with_parent()
+        for el in self._still_els:
             el.sync_state_with_parent()
         res = pad.link(els[0].get_static_pad("sink"))
         self.log(logging.INFO, "%s stream is %s, decoding with %s (link %s)",
                  "Ring" if from_ring else "camera", codec.upper(), names[2], res.value_nick)
+
+    # ---- stills: a JPEG from the already-decoded video every few seconds
+    #
+    # decoder -> tee -> queue "in" -> webrtcsink            (unchanged path)
+    #               \-> queue (leaky, 1) -> valve (closed) -> [vapostproc] ->
+    #                    videoconvert -> videoscale -> caps -> jpegenc -> appsink
+    # The valve is opened for one frame every stills.live_sample_seconds
+    # (App._tick), so the branch costs nothing between samples; the leaky
+    # queue keeps JPEG encoding off the video path. Any missing element just
+    # disables the stills (the video is unaffected).
+    def _still_branch(self, p):
+        self._still_els = []
+        try:
+            if not float(self.app.manager.stills_cfg.get("live_sample_seconds", 10) or 0):
+                return None       # 0 = off: the video path is built exactly as without stills
+        except Exception:
+            pass
+        enc = self.app.cfg["encoder"]
+        va_mem = enc["mode"] == "va" and enc["va_memory"]
+        names = ["tee", "queue", "valve"] + (["vapostproc"] if va_mem else []) + [
+            "videoconvert", "videoscale", "capsfilter", "jpegenc", "appsink"]
+        els = []
+        for n in names:
+            el = Gst.ElementFactory.make(n, None)
+            if el is None:
+                self.log(logging.INFO, "stills from live video are off (GStreamer element %s missing)", n)
+                return None
+            els.append(el)
+        tee, q, valve = els[0], els[1], els[2]
+        caps, jpeg, sink = els[-3], els[-2], els[-1]
+        tee.set_property("allow-not-linked", True)
+        q.set_property("max-size-buffers", 1)
+        q.set_property("max-size-bytes", 0)
+        q.set_property("max-size-time", 0)
+        Gst.util_set_object_arg(q, "leaky", "downstream")
+        valve.set_property("drop", True)
+        caps.set_property("caps", Gst.Caps.from_string("video/x-raw"))
+        jpeg.set_property("quality", 80)
+        for k, v in (("emit-signals", True), ("max-buffers", 1), ("drop", True), ("sync", False), ("async", False)):
+            sink.set_property(k, v)
+        sink.connect("new-sample", self._on_still_sample, self.gen)
+        for el in els[1:]:
+            p.add(el)
+        ok = True
+        for a, b in zip(els[1:], els[2:]):
+            ok = ok and a.link(b)
+        if not ok:
+            self.log(logging.INFO, "stills from live video are off (cannot link the sampling branch)")
+            for el in els[1:]:
+                el.set_state(Gst.State.NULL)
+                p.remove(el)
+            return None
+        p.add(tee)
+        tpad = tee.request_pad_simple("src_%u")
+        if tpad.link(q.get_static_pad("sink")) != Gst.PadLinkReturn.OK:
+            self.log(logging.INFO, "stills from live video are off (tee link failed)")
+        self.still_valve, self.still_caps = valve, caps
+        self._still_els = els[1:]
+        return tee
+
+    def still_sample(self):
+        """Open the valve for the next decoded frame (main loop)."""
+        v = self.still_valve
+        if v is not None and self.pipeline is not None:
+            v.set_property("drop", False)
+
+    def _on_still_sample(self, sink, gen):
+        sample = sink.emit("pull-sample")
+        v = self.still_valve
+        if v is not None:
+            v.set_property("drop", True)
+        if sample is None or gen != self.gen:
+            return Gst.FlowReturn.OK
+        buf = sample.get_buffer()
+        ok, info = buf.map(Gst.MapFlags.READ)
+        if ok:
+            try:
+                data = bytes(info.data)
+            finally:
+                buf.unmap(info)
+            try:
+                self.app.manager.on_snapshot(self.id, data, time.time(), source="live")
+            except Exception:
+                log.exception("saving a still")
+        return Gst.FlowReturn.OK
+
+    def _still_size(self, w, h):
+        """Stills from live video: at most 1280 px wide (the wall asks for
+        smaller copies by size)."""
+        c = self.still_caps
+        if c is None or not w or not h:
+            return
+        tw = min(w, 1280) // 2 * 2
+        th = max(2, int(round(h * tw / w)) // 2 * 2)
+        c.set_property("caps", Gst.Caps.from_string(
+            f"video/x-raw, width=(int){tw}, height=(int){th}, pixel-aspect-ratio=(fraction)1/1"))
+
+    def _probe_encoded(self, pad, info):
+        try:
+            buf = info.get_buffer()
+            if buf is not None:
+                self.stats.on_data(buf.get_size(), not buf.has_flags(Gst.BufferFlags.DELTA_UNIT))
+        except Exception:
+            pass
+        return Gst.PadProbeReturn.OK
+
+    def _probe_out(self, pad, info):
+        self.stats.queue_out += 1
+        return Gst.PadProbeReturn.OK
 
     def _probe(self, pad, info):
         if info.type & Gst.PadProbeType.BUFFER:
@@ -832,13 +1160,32 @@ class Camera:
             if self.last_buffer == 0.0:
                 self.healthy_since = now
                 self.state = "streaming"
-                self.log(logging.INFO, "receiving video")
+                self.log(logging.INFO, "receiving video (%.1f s after start)", now - self.started_at)
+                GLib.idle_add(self._first_frame_main, self.gen, now - self.started_at)
             self.last_buffer = now
+            self.stats.on_frame(now)
+            self.stats.queue_in += 1
         else:
             ev = info.get_event()
             if ev is not None and ev.type == Gst.EventType.CAPS:
                 self._on_caps(ev.parse_caps())
         return Gst.PadProbeReturn.OK
+
+    def _first_frame_main(self, gen, took):
+        if gen != self.gen or self.pipeline is None:
+            return False
+        self.wake_s = round(took, 1)
+        self.error = None            # live again: the last failure is history (kept in the log)
+        self.stage = "live"
+        self.test_mark("First video frame", True, f"after {took:.1f} s")
+        if self.src:
+            self._test_details()
+        return False
+
+    def _test_details(self):
+        w, h, fps = self.src
+        self.test_mark("Stream details", True, f"{(self.codec or '?').upper()} {w}x{h}"
+                       + (f" @ {float(fps):g} fps" if fps else ""))
 
     def _on_caps(self, caps):
         s = caps.get_structure(0)
@@ -853,11 +1200,15 @@ class Camera:
         new = (w, h, fps)
         if new != self.src:
             self.src = new
+            self._still_size(w, h)
             try:
                 self.app.manager.info.update(self.id, w, h, float(fps) if fps else self.cfg.get("fps"),
                                              source="stream")
             except Exception:
                 log.exception("saving camera size")
+            if self.last_buffer:
+                GLib.idle_add(lambda g=self.gen: (g == self.gen and self.pipeline is not None
+                                                  and self._test_details()) and False)
             feat = caps.get_features(0).to_string() if caps.get_features(0) else ""
             self.log(logging.INFO, "source %dx%d @ %s fps %s", w, h,
                      f"{float(fps):g}" if fps else "unknown", f"({feat})" if feat else "")
@@ -959,6 +1310,14 @@ class Camera:
             want = self.app.cfg["encoder"]["element"]
             if name != want:
                 self.log(logging.ERROR, "webrtcsink is using %s, not the configured %s", name, want)
+            rec = {"name": name, "frames": 0, "fps": None, "mark": (time.monotonic(), 0)}
+            with self.lock:
+                self.encoders[consumer_id] = rec
+
+            def count(_pad, _info, r=rec):
+                r["frames"] += 1
+                return Gst.PadProbeReturn.OK
+            encoder.get_static_pad("src").add_probe(Gst.PadProbeType.BUFFER, count)
         except Exception:
             log.exception("encoder-setup handler")
         return False  # let webrtcsink apply its default encoder settings
@@ -1067,15 +1426,23 @@ class Camera:
         src = msg.src.get_name() if msg.src else "?"
         if t == Gst.MessageType.ERROR:
             err, dbg = msg.parse_error()
-            self.log(logging.ERROR, "error from %s: %s", src, err.message)
-            self.log(logging.DEBUG, "debug: %s", dbg)
+            if "dec" in src:
+                self.decode_errors += 1
+            self.log(logging.ERROR, "error from %s: %s", src, diag.redact_text(err.message))
+            self.log(logging.DEBUG, "debug: %s", diag.redact_text(dbg))
             if "Signalling" in err.message or "signalling" in (dbg or ""):
                 self.log(logging.ERROR, "cannot reach the signalling server at ws://127.0.0.1:%d",
                          self.app.cfg["server"]["signalling_port"])
+            reason = f"error from {src}: {err.message}"
+            # rtspsrc puts the RTSP status ("Unauthorized (401)", "Not Found") in the debug text
+            hint = re.search(r"(Unauthorized|Not Found|Forbidden|Connection refused|timed? ?out|"
+                             r"Could not resolve[^\n]*|\b[45]\d\d\b[^\n]{0,40})", dbg or "", re.I)
+            if hint:
+                reason += f" ({hint.group(0).strip()})"
             if self.on_demand and src == "src":
-                self._session_over(f"error from {src}")
+                self._session_over(reason)
             else:
-                self.schedule_restart(f"error from {src}")
+                self.schedule_restart(reason)
         elif t == Gst.MessageType.EOS:
             if self.on_demand:
                 self._session_over("the stream ended (EOS)")
@@ -1083,7 +1450,9 @@ class Camera:
                 self.schedule_restart("camera ended the stream (EOS)")
         elif t == Gst.MessageType.WARNING:
             w, _ = msg.parse_warning()
-            self.log(logging.WARNING, "warning from %s: %s", src, w.message)
+            self.log(logging.WARNING, "warning from %s: %s", src, diag.redact_text(w.message))
+            if "dec" in src or "decod" in (w.message or "").lower():
+                self.decode_errors += 1
         elif t == Gst.MessageType.STATE_CHANGED and msg.src == self.pipeline:
             old, new, _ = msg.parse_state_changed()
             self.log(logging.DEBUG, "pipeline %s -> %s", old.value_nick, new.value_nick)
@@ -1101,6 +1470,150 @@ class Camera:
         return {"state": self.state, "kind": self.kind, "on_demand": self.on_demand,
                 "source": src, "viewers": cons,
                 "seconds_since_frame": round(time.monotonic() - self.last_buffer, 1) if self.last_buffer else None}
+
+    # ---- diagnostics (main loop): GStreamer-side numbers, cached for stats()
+    def collect(self):
+        now = time.monotonic()
+        self.stats.tick(now)
+        with self.lock:
+            encs = list(self.encoders.values())
+        for r in encs:
+            t0, f0 = r["mark"]
+            if now - t0 >= 1.0:
+                r["fps"] = round((r["frames"] - f0) / (now - t0), 1)
+                r["mark"] = (now, r["frames"])
+        p = self.pipeline
+        if p is None:
+            return
+        try:
+            if self.kind == "ring" and self.rtc is not None:
+                self._rtc_stats()
+            else:
+                self._jitter_stats(p)
+        except Exception as e:
+            self.log(logging.DEBUG, "stats: %s", e)
+
+    def _jitter_stats(self, p):
+        it = p.iterate_recurse()
+        lost = late = 0
+        jitter = None
+        found = False
+        while True:
+            res, el = it.next()
+            if res != Gst.IteratorResult.OK:
+                break
+            f = el.get_factory()
+            if f is None or f.get_name() != "rtpjitterbuffer":
+                continue
+            s = el.get_property("stats")
+            if s is None:
+                continue
+            found = True
+            ok, v = s.get_uint64("num-lost")
+            lost += v if ok else 0
+            ok, v = s.get_uint64("num-late")
+            late += v if ok else 0
+            ok, v = s.get_uint64("avg-jitter")
+            if ok:
+                jitter = max(jitter or 0, v / 1e6)
+        if found:
+            self.rtp = {"lost": int(lost), "jitter_ms": round(jitter, 1) if jitter is not None else None,
+                        "late": int(late)}
+
+    def _rtc_stats(self):
+        wb, gen = self.rtc, self.gen
+
+        def done(promise, _data=None):
+            try:
+                reply = promise.get_reply()
+                out = {"lost": 0, "jitter_ms": None, "late": 0}
+                ice = {}
+
+                def each(_field, value, _u=None):
+                    if not isinstance(value, Gst.Structure):
+                        return True
+                    name = value.get_name()
+                    if name == "inbound-rtp" or "inbound" in name:
+                        ok, v = value.get_int64("packets-lost")
+                        if not ok:
+                            ok, v = value.get_int("packets-lost")
+                        if ok:
+                            out["lost"] += max(0, int(v))
+                        ok, j = value.get_double("jitter")
+                        if ok:
+                            out["jitter_ms"] = max(out["jitter_ms"] or 0, round(j * 1000, 1))
+                    elif "candidate" in name and "pair" not in name:
+                        ct = value.get_string("candidate-type")
+                        if ct:
+                            key = "local" if "local" in name else "remote"
+                            ice.setdefault(key, ct)
+                    return True
+                if reply is not None:
+                    reply.foreach(each, None)
+                GLib.idle_add(self._rtc_stats_main, gen, out, ice)
+            except Exception as e:
+                log.debug("webrtcbin stats: %s", e)
+        wb.emit("get-stats", None, Gst.Promise.new_with_change_func(done, None))
+
+    def _rtc_stats_main(self, gen, rtp, ice):
+        if gen == self.gen:
+            self.rtp = rtp
+            if ice:
+                self.ice = dict(self.ice or {}, **ice)
+        return False
+
+    def stats_view(self) -> dict:
+        """CamStats (see the contract in README > Diagnostics)."""
+        now = time.monotonic()
+        d = self.detail()
+        snap = self.stats.snapshot(now)
+        live_for = (now - self.healthy_since) if (self.healthy_since and self.last_buffer) else None
+        src = self.src or (None, None, None)
+        with self.lock:
+            consumers = list(self.consumers.items())
+            encs = dict(self.encoders)
+        enc_cfg = self.app.cfg["encoder"]
+        viewers = []
+        for peer, c in consumers:
+            est = None
+            for _n, el in c.gccs:
+                try:
+                    v = el.get_property("estimated-bitrate")
+                    est = round(v / 1000, 1) if v else est
+                except Exception:
+                    pass
+            lvl = None
+            if c.governor is not None and c.level is not None:
+                L = c.governor.levels[c.level]
+                lvl = f"{L.width}x{L.height}@{float(L.fps):g}"
+            e = encs.get(peer) or {}
+            name = e.get("name")
+            viewers.append({"peer": peer, "sessions": c.sessions, "cap_kbps": round(c.cap / 1000, 1) if c.cap else None,
+                            "level": lvl, "estimated_kbps": est, "encoder": name,
+                            "hardware": (name.startswith("va") or "qsv" in name or "nv" in name) if name else None,
+                            "encode_fps": e.get("fps")})
+        renew = None
+        if self.kind == "ring" and live_for is not None:
+            renew = max(0, round(RING_SESSION - live_for))
+        ice = None
+        if self.ice:
+            ice = {"local": self.ice.get("local") or ("/".join(self.ice.get("local_seen", [])) or None),
+                   "remote": self.ice.get("remote") or ("/".join(self.ice.get("remote_seen", [])) or None),
+                   "state": self.ice.get("state")}
+        out = {"id": self.id, "name": self.cfg.get("name") or self.id, "kind": self.kind, "state": d["state"],
+               "stage": d["stage"], "on_demand": self.on_demand, "battery": self.cfg.get("battery"),
+               "uptime_s": round(live_for, 1) if live_for is not None else None,
+               "failures": self.failures, "restarts": self.restarts, "error": self.error,
+               "last_error_at": self.last_error_at, "retry_in": d["retry_in"],
+               "codec": self.codec, "width": src[0], "height": src[1],
+               "fps_nominal": float(src[2]) if src[2] else (self.cfg.get("fps") or None),
+               "decode_errors": self.decode_errors, "rtp": self.rtp, "ice": ice,
+               "session_age_s": round(live_for, 1) if live_for is not None else None,
+               "renew_in_s": renew, "wake_s": self.wake_s, "viewers": viewers}
+        out.update(snap)
+        if self.pipeline is None:
+            out.update(fps_in=None, kbps_in=None)
+        return out
 
 
 
@@ -1155,6 +1668,251 @@ class Control:
             self.request_exit()
 
 
+_scale_lock = threading.Lock()
+
+
+def gst_scale_jpeg(data: bytes, width: int) -> bytes | None:
+    """A smaller copy of a JPEG (for wall tiles); None on any problem."""
+    with _scale_lock:
+        pipe = Gst.parse_launch(
+            "appsrc name=src caps=image/jpeg ! jpegdec ! videoconvert ! videoscale ! "
+            f"video/x-raw,width={int(width)},pixel-aspect-ratio=1/1 ! jpegenc quality=80 ! "
+            "appsink name=out sync=false")
+        try:
+            src, out = pipe.get_by_name("src"), pipe.get_by_name("out")
+            pipe.set_state(Gst.State.PLAYING)
+            src.emit("push-buffer", Gst.Buffer.new_wrapped(data))
+            src.emit("end-of-stream")
+            sample = out.emit("try-pull-sample", 3 * Gst.SECOND)
+            if sample is None:
+                return None
+            buf = sample.get_buffer()
+            ok, info = buf.map(Gst.MapFlags.READ)
+            if not ok:
+                return None
+            try:
+                return bytes(info.data)
+            finally:
+                buf.unmap(info)
+        finally:
+            pipe.set_state(Gst.State.NULL)
+
+
+def versions() -> dict:
+    gst = None
+    try:
+        gst = Gst.version_string() if Gst is not None else None
+    except Exception:
+        pass
+    return {"camwall": os.environ.get("CAMWALL_VERSION") or "2026.12", "gstreamer": gst,
+            "python": sys.version.split()[0]}
+
+
+class HealthSampler:
+    """Server-side numbers for GET /health: host/process CPU, RAM, GPU
+    (sysstats.py, sampled every 10 s in its own thread because intel_gpu_top
+    may take a moment) and a 10-minute history."""
+
+    def __init__(self, app=None, every: float = 10.0):
+        self.app, self.every = app, every
+        self.latest = {}
+        self.history = {"t": [], "cpu": [], "gpu": [], "mem": []}
+        self._lk = threading.Lock()
+        self._stop = threading.Event()
+        try:
+            import sysstats
+            self.sampler = sysstats.Sampler()
+        except Exception as e:      # never fatal
+            log.warning("system statistics unavailable: %s", e)
+            self.sampler = None
+
+    def start(self):
+        threading.Thread(target=self._run, name="health", daemon=True).start()
+
+    def stop(self):
+        self._stop.set()
+
+    def sample_once(self):
+        if self.sampler is None:
+            return
+        try:
+            s = self.sampler.sample()
+        except Exception as e:
+            log.debug("sysstats: %s", e)
+            return
+        with self._lk:
+            self.latest = s
+            h = self.history
+            host, gpu = s.get("host") or {}, s.get("gpu") or {}
+            for k, v in (("t", round(time.time())), ("cpu", host.get("cpu_pct")), ("gpu", gpu.get("busy_pct")),
+                         ("mem", host.get("mem_pct"))):
+                h[k].append(v)
+                del h[k][:-60]
+
+    def _run(self):
+        first = True
+        while not self._stop.wait(1.0 if first else self.every):
+            first = False
+            self.sample_once()
+
+    def view(self) -> dict:
+        with self._lk:
+            return {"system": dict(self.latest), "history": {k: list(v) for k, v in self.history.items()}}
+
+
+def _encoder_info(cfg, cams) -> dict:
+    e = cfg["encoder"]
+    sessions = sum(sum(max(0, c.sessions) for c in cam.consumers.values()) for cam in cams)
+    return {"element": e["element"], "mode": e["mode"], "hardware": e["mode"] == "va", "sessions": sessions}
+
+
+class CameraActions:
+    """Admin actions and diagnostics for the internal API (api.py). Called
+    from HTTP threads; anything touching GStreamer runs on the main loop."""
+
+    def __init__(self, app: "App"):
+        self.app = app
+
+    def _main(self, fn, timeout=5.0):
+        box, ev = {}, threading.Event()
+
+        def run():
+            try:
+                box["r"] = fn()
+            except Exception as e:
+                log.exception("camera action")
+                box["r"] = {"error": f"internal error ({type(e).__name__})"}
+            ev.set()
+            return False
+        GLib.idle_add(run)
+        if not ev.wait(timeout):
+            return {"error": "the streaming service is busy; try again"}
+        return box["r"]
+
+    def _cam(self, cam_id):
+        return self.app.by_id.get(cam_id)
+
+    def retry(self, cam_id):
+        def f():
+            cam = self._cam(cam_id)
+            if cam is None:
+                return {"error": "no such camera"}
+            cam.log(logging.INFO, "retry requested from the admin panel")
+            cam.retry_now()
+            return {"ok": True}
+        return self._main(f)
+
+    def stop(self, cam_id):
+        def f():
+            cam = self._cam(cam_id)
+            if cam is None:
+                return {"error": "no such camera"}
+            cam.log(logging.INFO, "stop requested from the admin panel")
+            if cam.ctl is not None:
+                cam.ctl.hold_until = float("-inf")
+                cam.stop(idle=True)
+                cam.ctl.stopped()
+                return {"ok": True, "note": "stopped; it starts again when a screen shows it"}
+            cam.stop(idle=True)
+            cam.failures = 0
+            return {"ok": True, "note": "stopped until the next retry or settings change"}
+        return self._main(f)
+
+    def wake(self, cam_id):
+        def f():
+            cam = self._cam(cam_id)
+            if cam is None:
+                return {"error": "no such camera"}
+            if cam.ctl is None:
+                cam.retry_now()
+                return {"ok": True, "seconds": 0}
+            now = time.monotonic()
+            if cam.limiter is not None and cam.pipeline is None:
+                wait, why = cam.limiter.check(now)
+                if wait > 0:
+                    return {"error": why, "retry_in": int(wait) + 1}
+            cam.log(logging.INFO, "wake requested from the admin panel (kept on for %d s)", WAKE_HOLD)
+            cam.ctl.hold(now, WAKE_HOLD)
+            self.app.demand_soon()
+            return {"ok": True, "seconds": WAKE_HOLD}
+        return self._main(f)
+
+    def test_start(self, cam_id):
+        def f():
+            cam = self._cam(cam_id)
+            if cam is None:
+                return {"error": "no such camera"}
+            if cam.test and cam.test["running"]:
+                return {"ok": True, "note": "a test is already running"}
+            cam.log(logging.INFO, "live-view test started from the admin panel")
+            cam.test_begin()
+            t = cam.test
+            if t["running"]:
+                GLib.timeout_add_seconds(TEST_SECONDS, cam.test_timeout, t)
+                if cam.pipeline is None:
+                    if cam.limiter is not None:
+                        wait, why = cam.limiter.check()
+                        if wait > 0:
+                            cam.test_fail(why + f"; try again in {int(wait) + 1} s")
+                            return {"ok": True}
+                    if cam.restart_timer:
+                        GLib.source_remove(cam.restart_timer)
+                        cam.restart_timer = None
+                    cam.failures = 0
+                    cam.blocked_until = None
+                    if cam.ctl is not None:
+                        cam.ctl.hold(time.monotonic(), TEST_SECONDS + 15)
+                        if not cam.ctl.running:
+                            cam.ctl.started(time.monotonic())
+                    self.app._start(cam)
+            return {"ok": True}
+        return self._main(f)
+
+    def test_get(self, cam_id):
+        cam = self._cam(cam_id)
+        return cam.test_view() if cam is not None else {"error": "no such camera"}
+
+    def stats(self, cam_id):
+        cam = self._cam(cam_id)
+        return cam.stats_view() if cam is not None else {"error": "no such camera"}
+
+    def health(self) -> dict:
+        cams = self.app.cameras
+        h = self.app.health.view()
+        return {"uptime_s": round(time.time() - BOOT_WALL), "versions": versions(),
+                "system": h["system"], "history": h["history"],
+                "encoder": _encoder_info(self.app.cfg, cams),
+                "cameras": {c.id: c.stats_view() for c in cams}, "video": True}
+
+
+class LiteActions:
+    """--hints-only / startup check failed: no pipelines to act on."""
+
+    def __init__(self, cfg, why):
+        self.cfg, self.why = cfg, why
+        self.health_sampler = HealthSampler()
+        self.health_sampler.start()
+
+    def _no(self, *_a):
+        return {"error": f"video is not running ({self.why}); see Settings > Diagnostics"}
+
+    retry = stop = wake = test_start = _no
+
+    def test_get(self, _cam_id):
+        return {"running": False, "started_at": None, "stages": [], "result": None}
+
+    def stats(self, cam_id):
+        return self._no()
+
+    def health(self):
+        h = self.health_sampler.view()
+        e = self.cfg["encoder"]
+        return {"uptime_s": round(time.time() - BOOT_WALL), "versions": versions(), "system": h["system"],
+                "history": h["history"], "encoder": {"element": e["element"], "mode": e["mode"],
+                                                     "hardware": e["mode"] == "va", "sessions": 0},
+                "cameras": {}, "video": False, "why": self.why}
+
+
 class App:
     def __init__(self, cfg: dict, data_dir: str | None = None, source=None):
         self.cfg = cfg
@@ -1170,9 +1928,14 @@ class App:
         self.by_id: dict[str, Camera] = {}      # replaced, never mutated (read from other threads)
         self.manager = Manager(cfg, data_dir, on_change=self._entries_changed)
         self.manager.state_fn = self.cam_state
+        self.manager.detail_fn = self.cam_detail
+        if Gst is not None:
+            self.manager.snapshots.scaler = gst_scale_jpeg
         self.source = source or settings_mod.SettingsSource(None, {k: v for k, v in cfg.items() if k != "server"})
         self.control = Control(self.source, self.apply_settings, cfg["encoder"],
                                post=lambda fn: GLib.idle_add(fn), request_exit=self.request_restart)
+        self.health = HealthSampler(self)
+        self._ticks = 0
 
     @property
     def cameras(self):
@@ -1192,6 +1955,37 @@ class App:
     def cam_state(self, cam_id: str) -> str:
         cam = self.by_id.get(cam_id)
         return cam.api_state() if cam is not None else "idle"
+
+    def cam_detail(self, cam_id: str) -> dict:
+        cam = self.by_id.get(cam_id)
+        if cam is None:
+            return {}
+        d = cam.detail()
+        d.pop("state", None)
+        return d
+
+    def demand_soon(self):
+        if self.loop is not None and not self._demand_pending:
+            self._demand_pending = True
+            GLib.idle_add(self._demand_now)
+
+    def on_camera_failure(self, cam):
+        """Auto fallback: a Ring camera that failed ring.fallback_after times in
+        a row from one source switches to the other source, if that knows it
+        and the camera's own source setting is "auto"."""
+        r = self.cfg.get("ring") or {}
+        if cam.kind not in ("ring", "ring-mqtt") or not r.get("fallback", True):
+            return
+        if cam.failures < int(r.get("fallback_after", 3)):
+            return
+        if ((r.get("cameras") or {}).get(cam.id) or {}).get("source", "auto") != "auto":
+            return
+        other = self.manager.other_source(cam.id, cam.kind)
+        if not other:
+            return
+        cam.log(logging.WARNING, "%d failed starts via %s; switching this camera to %s (auto fallback)",
+                cam.failures, cam.kind, "ring-mqtt" if other == "mqtt" else "direct Ring")
+        GLib.idle_add(lambda: self.manager.registry.set_fallback(cam.id, other) and False)
 
     def on_hint(self, peer):
         # called from the HTTP thread
@@ -1253,6 +2047,7 @@ class App:
                 cam = None
             if cam is None:
                 cam = Camera(self, cfg)
+                self._limits(cam)
                 new[e.id] = cam
                 if not cam.on_demand:
                     self._start(cam)
@@ -1272,6 +2067,7 @@ class App:
                     cam.stop()
                     cam.failures = 0
                     self._start(cam)
+            self._limits(cam)
             new[e.id] = cam
         for cid, cam in old.items():
             if cid not in new:
@@ -1283,12 +2079,22 @@ class App:
         self.by_id = new
         return False
 
+    def _limits(self, cam):
+        if cam.limiter is None:
+            return
+        r = self.cfg.get("ring") or {}
+        o = (r.get("cameras") or {}).get(cam.id) or {}
+        gap = o.get("wake_min_gap_seconds")
+        mx = o.get("max_live_seconds_per_hour")
+        cam.limiter.configure(r.get("wake_min_gap_seconds", 30) if gap is None else gap,
+                              r.get("battery_max_live_seconds_per_hour", 900) if mx is None else mx)
+
     def _start(self, cam):
         try:
             cam.start()
         except Exception as e:
-            cam.log(logging.ERROR, "start failed: %s", e)
-            cam.schedule_restart("start failed")
+            cam.log(logging.ERROR, "start failed: %s", diag.redact_text(e))
+            cam.schedule_restart(str(e) or "start failed")
 
     # ---- on-demand
     def _demand_now(self):
@@ -1304,8 +2110,28 @@ class App:
             if ctl is None:
                 continue
             live_since = cam.healthy_since if cam.last_buffer else None
+            lim = cam.limiter
+            if (lim is not None and ctl.running and cam.on_demand and lim.max_per_hour
+                    and lim.live_seconds(now) >= lim.max_per_hour):
+                why = (f"battery protection: live for {int(lim.live_seconds(now) / 60)} min in the last hour "
+                       f"(limit {int(lim.max_per_hour / 60)} min)")
+                cam.log(logging.WARNING, "stopping: %s", why)
+                cam.stop(idle=True)
+                ctl.stopped()
+                cam.set_error(why)
+                cam.blocked_until = now + max(60.0, lim.check(now)[0])
+                continue
             act = ctl.step(now, cam.id in strong, cam.id in weak, cam.consumer_count(), live_since)
             if act == demand.START:
+                if cam.limiter is not None:
+                    wait, why = cam.limiter.check(now)
+                    if wait > 0:
+                        if not cam.blocked_until or cam.blocked_until <= now:
+                            cam.log(logging.WARNING, "%s; next wake in %d s", why, wait)
+                            cam.set_error(why)
+                        cam.blocked_until = now + wait
+                        continue
+                    cam.blocked_until = None
                 cam.log(logging.INFO, "starting on demand (%s)", ctl.reason)
                 ctl.started(now)
                 cam.failures = 0
@@ -1320,16 +2146,34 @@ class App:
     # ---- timers
     def _tick(self):
         now = time.monotonic()
+        self._ticks += 1
         for cam in self.cameras:
             try:
                 cam.watchdog(now)
+                if self._ticks % 2 == 0:
+                    cam.collect()
             except Exception:
                 log.exception("watchdog")
+            try:
+                self._still_tick(cam, now)
+            except Exception:
+                log.exception("stills")
         try:
             self._demand()
         except Exception:
             log.exception("on-demand")
         return True
+
+    def _still_tick(self, cam, now):
+        if cam.pipeline is None or not cam.last_buffer or cam.still_valve is None or now < cam.still_next:
+            return
+        conf = next((c for c in self.cfg.get("cameras") or [] if c["id"] == cam.id), {}) if cam.kind == "rtsp" else {}
+        every = stills.rtsp_plan(conf, self.manager.stills_cfg, True)["sample"]
+        if every <= 0:
+            cam.still_next = now + 30
+            return
+        cam.still_next = now + every
+        cam.still_sample()
 
     def _expire(self):
         for peer in self.hints.expire():
@@ -1354,8 +2198,11 @@ class App:
         self.loop = GLib.MainLoop()
         GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, self.shutdown)
         GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGINT, self.shutdown)
+        logbuffer.install(log)
         hs = HintServer(self.cfg["server"]["hint_port"], self.hints, self.on_hint, self.status,
-                        api=Api(self.manager, control=self.control))
+                        api=Api(self.manager, control=self.control, actions=CameraActions(self),
+                                logs=logbuffer.BUFFER))
+        self.health.start()
         hs.start()
         log.info("size-hint listener and internal API on 127.0.0.1:%d", self.cfg["server"]["hint_port"])
         self.sync_cameras()
@@ -1409,9 +2256,10 @@ def run_lite(cfg, data_dir, source, problems=(), why="hints-only mode") -> int:
 
     extra = [{"path": "environment", "message": p} for p in problems]
     control = Control(source, apply, cfg["encoder"], request_exit=request_exit, extra_errors=extra)
+    logbuffer.install(log)
     hs = HintServer(cfg["server"]["hint_port"], hints,
                     lambda p: log.debug("hint from %s: %s", p, hints.snapshot().get(p)),
-                    api=Api(mgr, control=control))
+                    api=Api(mgr, control=control, actions=LiteActions(cfg, why), logs=logbuffer.BUFFER))
     log.info("%s: API on 127.0.0.1:%d, no video pipelines", why, cfg["server"]["hint_port"])
     try:
         signal.signal(signal.SIGINT, lambda *_: stop.set())

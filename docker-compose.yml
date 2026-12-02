@@ -16,6 +16,12 @@ services:
     network_mode: host
     devices:
       - /dev/dri:/dev/dri          # Intel GPU (Quick Sync); group access is handled automatically
+    # Optional, only for the GPU busy % on the admin Health page (CPU, memory and the GPU
+    # frequency work without it): intel_gpu_top (igt-gpu-tools, not in the image by default)
+    # reads the i915 performance counters, which needs PERFMON (SYS_ADMIN on kernels < 5.8)
+    # or kernel.perf_event_paranoid=0 on the host. Not needed for video.
+    # cap_add:
+    #   - PERFMON
     volumes:
       - ./config:/config:ro        # config.toml: the admin login (and optional ports) only. Optional:
                                    # the CAMWALL_* variables below do the same (a set variable wins).

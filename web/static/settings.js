@@ -27,6 +27,38 @@ function fill() {
   $("eMaxB").value = Math.round(e.max_bitrate / 1000);
   $("eSmooth").checked = e.smooth_mitigation; $("eVaMem").checked = e.va_memory;
   syncSlider();
+  const st = S.stills || {};
+  $("stLive").value = st.live_sample_seconds ?? 10; $("stHttp").value = st.http_seconds ?? 300;
+}
+
+$("stSave").onclick = () => saveSection("stills", $("stSave"), $("stMsg"), () => {
+  const num = (id, d) => ($(id).value === "" ? d : Math.round(+$(id).value));
+  return { stills: { live_sample_seconds: num("stLive", 10), http_seconds: num("stHttp", 300) } };
+}, "Saved. Applies within a few seconds.");
+
+// Save one section: progress on the button, errors under the fields, a toast with the outcome.
+async function saveSection(id, button, msgEl, patchFn, okText) {
+  const sec = $(id);
+  if ([...sec.querySelectorAll("input, select")].some((i) => !validateField(i))) {
+    msgEl.className = "hint error"; msgEl.textContent = "Fix the fields marked in red first.";
+    return false;
+  }
+  msgEl.className = "hint"; msgEl.textContent = "";
+  let ok = false;
+  await withBusy(button, async () => {
+    const r = await saveSettings(patchFn());
+    const rest = showFieldErrors(sec, r.errors);
+    if (!r.ok) {
+      const d = sec.querySelector("details");
+      if (d && d.querySelector(".field-error")) d.open = true;
+      throw { message: rest.length ? rest[0].message : "Some values were not accepted: see the fields marked in red." };
+    }
+    S = r.settings; fill();
+    markSaved(sec);
+    ok = true;
+    msgEl.textContent = okText || "Saved.";
+  }, { done: okText || "Saved.", onError: (e) => { msgEl.className = "hint error"; msgEl.textContent = errText(e); } });
+  return ok;
 }
 
 function syncSlider() {
@@ -50,37 +82,44 @@ function mqttPatch() {
     username: $("mUser").value, password: $("mPass").value,
     discovery_prefix: $("mDisc").value, base_topic: $("mBase").value } };
 }
-async function saveMqtt() {
-  $("mMsg").textContent = "Saving…";
-  const r = await saveSettings(mqttPatch());
-  const rest = showFieldErrors($("mqtt"), r.errors);
-  if (!r.ok) { $("mMsg").textContent = rest.length ? rest[0].message : "Fix the fields marked above."; return false; }
-  S = r.settings; fill();
-  $("mMsg").textContent = "Saved.";
-  return true;
-}
+const saveMqtt = () => saveSection("mqtt", $("mSave"), $("mMsg"), mqttPatch,
+  $("mEnabled").checked ? "Saved. Connecting to the broker…" : "Saved. The Home Assistant link is off.").then((ok) => {
+  if (ok) setTimeout(mqttStatus, 1500);
+  return ok;
+});
 $("mSave").onclick = saveMqtt;
+// Test the values typed in the form (nothing is saved): look up -> connect -> sign in.
 $("mTest").onclick = async () => {
-  if (!(await saveMqtt())) return;
-  if (!$("mEnabled").checked) { $("mMsg").textContent = "Saved. MQTT is turned off."; return; }
-  $("mMsg").textContent = "Connecting…";
-  for (let i = 0; i < 12; i++) {
-    await new Promise((r) => setTimeout(r, 750));
-    const st = await api("mqtt").catch(() => null);
-    if (!st) continue;
-    if (st.connected) { $("mMsg").textContent = "Connected to the broker."; return mqttStatus(); }
-    if (/refused|not author|bad user|password/i.test(st.last_error || "")) {
-      $("mMsg").textContent = "Connection refused: " + st.last_error; return mqttStatus();
-    }
-  }
-  const st = await api("mqtt").catch(() => ({}));
-  $("mMsg").textContent = "Broker unreachable" + (st.last_error ? ": " + st.last_error : "") + ".";
-  mqttStatus();
+  const out = $("mMsg");
+  const p = mqttPatch().mqtt;
+  const where = (p.host || "the broker") + ":" + p.port;
+  out.className = "hint";
+  out.textContent = `Connecting to ${where} and signing in…`;
+  const tick = setTimeout(() => { out.textContent = `Still waiting for ${where}… (gives up after 5 s)`; }, 1500);
+  await withBusy($("mTest"), async () => {
+    let r;
+    try {
+      r = await api("mqtt/test", { method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ host: p.host, port: p.port, username: p.username, password: p.password }) });
+    } catch (e) { r = e.body && e.body.message ? e.body : { ok: false, message: e.message, hint: e.hint }; }
+    clearTimeout(tick);
+    out.className = "hint " + (r.ok ? "ok-text" : "error");
+    out.textContent = (r.message || r.error || "No answer.") + (r.hint ? " " + r.hint : "") + (r.ms != null ? ` (${r.ms} ms)` : "");
+    if (r.ok && !$("mEnabled").checked) out.textContent += " Turn on “Connect to an MQTT broker” and save to use it.";
+    else if (r.ok && $("mqtt").classList.contains("dirty")) out.textContent += " Not saved yet.";
+    if (!r.ok) throw { message: r.message || r.error, hint: r.hint };
+  }, { onError: () => {} });
+  clearTimeout(tick);
 };
 async function mqttStatus() {
   const st = await api("mqtt").catch(() => null);
-  $("mqttStatus").replaceChildren(el("span", { class: "dot" + (st && st.connected ? " on" : st && st.enabled ? " warn" : "") }), " ",
-    !st ? "status unknown" : st.connected ? "connected" : st.enabled ? "not connected" + (st.last_error ? ": " + st.last_error : "") : "off");
+  const chip = !st ? statusChip("", "Status unknown", "Camwall did not answer")
+    : st.connected ? statusChip("ok", "Connected")
+    : st.enabled ? statusChip(st.last_error ? "bad" : "warn", st.last_error ? "Not connected" : "Connecting…", st.last_error || "")
+    : statusChip("", "Off");
+  const box = $("mqttStatus");
+  if (box.textContent !== chip.textContent) box.replaceChildren(chip);
+  $("mqttWhy").textContent = st && st.enabled && !st.connected && st.last_error ? "Last problem: " + st.last_error : "";
 }
 
 // ---- trigger key
@@ -96,32 +135,36 @@ async function loadAccess() {
         : "Set [admin] password in the config file") + " and restart camwall."
     : `Example: ${location.origin}/api/displays/kitchen/show?show=cameras&seconds=60&key=${a.trigger_key}`;
 }
-$("kReq").onchange = async () => { await api("access", { method: "PUT", body: JSON.stringify({ trigger_key_required: $("kReq").checked }) }); loadAccess(); };
+// optimistic: the switch flips at once and flips back if the server says no
+$("kReq").onchange = async () => {
+  const want = $("kReq").checked;
+  $("kRow").hidden = !want;
+  try {
+    await api("access", { method: "PUT", body: JSON.stringify({ trigger_key_required: want }) });
+    toast(want ? "Triggers now need the key." : "Triggers work without a key.", "ok");
+  } catch (e) {
+    $("kReq").checked = !want; $("kRow").hidden = want;
+    toastError(e, "Could not change the setting.");
+  }
+  loadAccess().catch(() => {});
+};
 $("kNew").onclick = async () => {
-  if (!confirm("Make a new key? Anything using the old key stops working.")) return;
-  await api("access", { method: "PUT", body: JSON.stringify({ regenerate: true }) });
-  loadAccess();
+  if (!await askUser("Anything using the old key stops working.", { title: "Make a new key?", ok: "Make new key", danger: true })) return;
+  await withBusy($("kNew"), () => api("access", { method: "PUT", body: JSON.stringify({ regenerate: true }) }),
+    { done: "New key made. Update anything that used the old one." });
+  loadAccess().catch(() => {});
 };
 $("kCopy").onclick = () => copyText($("kVal").value, $("kCopy"));
 
 // ---- video
 $("eSave").onclick = async () => {
-  $("eMsg").textContent = "Saving…";
   const kb = (id) => Math.round((+$(id).value || 0) * 1000);
-  const r = await saveSettings({ encoder: {
+  const ok = await saveSection("video", $("eSave"), $("eMsg"), () => ({ encoder: {
     mode: $("eMode").value, element: $("eElement").value, bits_per_pixel: +$("eBpp").value,
     min_height: +$("eMinH").value, min_fps: +$("eMinFps").value,
     min_bitrate: kb("eMinB"), start_bitrate: kb("eStartB"), max_bitrate: kb("eMaxB"),
-    smooth_mitigation: $("eSmooth").checked, va_memory: $("eVaMem").checked } });
-  const rest = showFieldErrors($("video"), r.errors);
-  if (!r.ok) {
-    $("video").querySelector("details").open = true;
-    $("eMsg").textContent = rest.length ? rest[0].message : "Fix the fields marked above.";
-    return;
-  }
-  S = r.settings; fill();
-  $("eMsg").textContent = "Saved.";
-  setTimeout(showApplied, 1500);
+    smooth_mitigation: $("eSmooth").checked, va_memory: $("eVaMem").checked } }), "Saved.");
+  if (ok) setTimeout(showApplied, 1500);
 };
 
 // ---- what the streamer made of the settings
@@ -152,7 +195,78 @@ async function showApplied() {
   }
 }
 
-load();
-loadAccess();
+// ---- diagnostics: logs, self-test, debug report
+let logLines = [];
+async function loadCamerasForLogs() {
+  try {
+    const cfg = await api("config");
+    const sel = $("lCam");
+    for (const c of cfg.cameras) sel.append(el("option", { value: c.id }, `${c.name} (${c.id})`));
+  } catch { /* streamer down: "All cameras" still works */ }
+}
+const LEVELS = { DEBUG: 10, INFO: 20, WARNING: 30, ERROR: 40, CRITICAL: 50 };
+function fmtLine(l) {
+  const d = new Date((l.t || 0) * 1000);
+  const ts = d.toLocaleTimeString([], { hour12: false });
+  return `${ts} ${(l.src || "").padEnd(8)} ${(l.level || "").padEnd(7)} ${l.msg || ""}`;
+}
+function showLogs() {
+  const min = LEVELS[$("lLevel").value] || 0;
+  const find = $("lFind").value.trim().toLowerCase();
+  const lines = logLines.filter((l) => (LEVELS[l.level] || 20) >= min && (!find || (l.msg || "").toLowerCase().includes(find)));
+  const box = $("logBox");
+  const atEnd = box.scrollTop + box.clientHeight >= box.scrollHeight - 20;
+  const text = lines.length ? lines.map(fmtLine).join("\n")
+    : logLines.length ? "No lines match the filter." : "Nothing logged yet.";
+  if (box.textContent !== text) box.textContent = text;
+  if (atEnd) box.scrollTop = box.scrollHeight;
+}
+async function loadLogs() {
+  const cam = $("lCam").value;
+  try {
+    const r = await api("logs?n=400" + (cam ? "&camera=" + encodeURIComponent(cam) : ""));
+    logLines = r.lines || [];
+  } catch (e) {
+    logLines = [{ t: Date.now() / 1000, src: "page", level: "ERROR", msg: "Could not load the logs: " + errText(e) }];
+  }
+  showLogs();
+}
+$("lRefresh").onclick = () => withBusy($("lRefresh"), loadLogs);
+$("lCam").onchange = loadLogs;
+$("lLevel").onchange = showLogs;
+$("lFind").oninput = showLogs;
+$("lCopy").onclick = () => copyText($("logBox").textContent, $("lCopy"));
+every(5000, () => { if ($("lAuto").checked) loadLogs(); });
+
+$("stRun").onclick = async () => {
+  const b = $("stRun"), out = $("stOut");
+  b.disabled = true; b.classList.add("is-busy");
+  out.hidden = false; out.textContent = "Checking every GStreamer element, the GPU encoder and decoder…";
+  try {
+    const res = await fetch("/api/selftest", { method: "POST", cache: "no-store" });
+    const r = await res.json().catch(() => ({}));
+    if (r.error) toastError(r); else toast(r.rc === 0 ? "Self-test passed." : "Self-test found problems: see the FAIL lines.", r.rc === 0 ? "ok" : "bad");
+    out.textContent = r.error ? "Self-test could not run: " + errText(r)
+      : (r.output || "(no output)") + `\n\nExit code ${r.rc}` + (r.rc === 0 ? " (all essential checks passed)" : " (see FAIL lines above)");
+  } catch { out.textContent = "Camwall is not reachable; the self-test did not run."; }
+  b.disabled = false; b.classList.remove("is-busy");
+};
+
+async function copyDebugReport(button, msgEl) {
+  await withBusy(button, async () => {
+    const r = await api("debug-report");
+    await copyText(JSON.stringify(r, null, 1), button);
+    if (msgEl) msgEl.textContent = "Debug report copied (passwords and tokens are masked). Paste it where you asked for help.";
+  }, { failText: "Could not build the report." });
+}
+$("dReport").onclick = () => copyDebugReport($("dReport"), $("dMsg"));
+
+load().catch((e) => {
+  $("applied").replaceChildren(el("div", { class: "notice" }, "Could not load the settings: " + errText(e)));
+});
+loadAccess().catch(() => {});
 mqttStatus();
-setInterval(mqttStatus, 10000);
+every(10000, mqttStatus);
+for (const id of ["mqtt", "video", "stills"]) trackDirty($(id));
+loadCamerasForLogs();
+loadLogs();

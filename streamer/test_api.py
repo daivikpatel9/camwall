@@ -170,12 +170,17 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(code, 200)
         cams = data["cameras"]
         self.assertEqual([c["id"] for c in cams], ["driveway", "ring_aa"])
-        keys = {"id", "name", "kind", "on_demand", "has_snapshot", "state", "battery", "width", "height", "fps"}
+        keys = {"id", "name", "kind", "on_demand", "has_snapshot", "state", "battery", "width", "height", "fps",
+                "error", "failures", "last_error_at", "retry_in", "stage", "still_at", "still_source"}
         for c in cams:
-            self.assertEqual(set(c), keys)
+            self.assertEqual(set(c) - {"ring"}, keys)
+        self.assertNotIn("ring", cams[0])
+        self.assertEqual(cams[1]["ring"]["sources"], ["ring"])
         self.assertEqual(cams[0], {"id": "driveway", "name": "driveway", "kind": "rtsp", "on_demand": False,
                                    "has_snapshot": False, "state": "idle", "battery": None,
-                                   "width": 2560, "height": 1440, "fps": 25.0})
+                                   "width": 2560, "height": 1440, "fps": 25.0, "error": None, "failures": 0,
+                                   "last_error_at": None, "retry_in": None, "stage": None,
+                                   "still_at": None, "still_source": None})
         self.assertEqual((cams[1]["kind"], cams[1]["battery"], cams[1]["width"]), ("ring", True, None))
         self.assertNotIn("rtsp://", json.dumps(data))           # no URLs, so no passwords
 

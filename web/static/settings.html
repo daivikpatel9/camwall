@@ -5,6 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Camwall settings</title>
 <link rel="stylesheet" href="/static/style.css">
+<style>@view-transition { navigation: auto; }</style>
 </head>
 <body class="admin">
 <main class="page stack">
@@ -17,7 +18,7 @@
       <span>Connect to an MQTT broker<small>Screens, profiles, popups and sounds appear in Home Assistant through MQTT discovery.</small></span></label>
     <div class="form-grid">
       <div class="field"><label for="mHost">Broker host</label><input type="text" id="mHost" data-path="mqtt.host" placeholder="homeassistant.local"></div>
-      <div class="field"><label for="mPort">Port</label><input type="number" id="mPort" data-path="mqtt.port" min="1" max="65535"></div>
+      <div class="field"><label for="mPort">Port</label><input type="number" id="mPort" data-path="mqtt.port" min="1" max="65535" step="1" placeholder="1883"></div>
       <div class="field"><label for="mUser">Username</label><input type="text" id="mUser" data-path="mqtt.username" autocomplete="off"></div>
       <div class="field"><label for="mPass">Password</label><input type="password" id="mPass" data-path="mqtt.password" autocomplete="new-password"></div>
     </div>
@@ -27,8 +28,9 @@
         <div class="field"><label for="mBase">Base topic</label><input type="text" id="mBase" data-path="mqtt.base_topic"></div>
       </div>
     </details>
-    <div class="row"><button class="primary" id="mSave">Save</button><button id="mTest">Save and test connection</button>
-      <span class="hint" id="mMsg"></span></div>
+    <div class="row"><button class="primary" id="mSave">Save</button><button id="mTest" title="Connects with the values above without saving them">Test connection</button>
+      <span class="hint" id="mMsg" role="status" aria-live="polite"></span></div>
+    <p class="hint" id="mqttWhy"></p>
   </section>
 
   <section class="section panel" id="access">
@@ -64,7 +66,44 @@
       <label class="switch"><input type="checkbox" id="eVaMem" data-path="encoder.va_memory">
         <span>GPU memory hand-over<small>Keep decoded frames in GPU memory (faster on most Intel/AMD GPUs). Turn off if hardware encoding shows corrupted pictures.</small></span></label>
     </details>
-    <div class="row"><button class="primary" id="eSave">Save</button><span class="hint" id="eMsg"></span></div>
+    <div class="row"><button class="primary" id="eSave">Save</button><span class="hint" id="eMsg" role="status" aria-live="polite"></span></div>
+  </section>
+
+  <section class="section panel" id="stills">
+    <div class="section-head"><h2>Still pictures</h2></div>
+    <p class="hint">Every camera keeps a recent still, so a screen never shows an empty tile: it is shown at once
+      and the live video fades in over it. Ring stills are set on the Cameras page (battery cameras are never woken
+      for a picture unless you choose an interval there).</p>
+    <div class="form-grid">
+      <div class="field"><label for="stLive">From live video, every (s)</label>
+        <input type="number" id="stLive" data-path="stills.live_sample_seconds" min="0" placeholder="10">
+        <p class="hint">A picture from the video that is already decoded: no extra camera connection. 0 = off; at least 2.</p></div>
+      <div class="field"><label for="stHttp">Camera snapshot address, every (s)</label>
+        <input type="number" id="stHttp" data-path="stills.http_seconds" min="0" placeholder="300">
+        <p class="hint">Only for cameras with a snapshot address, while their video is not running. 0 = off; at least 10.</p></div>
+    </div>
+    <div class="row"><button class="primary" id="stSave">Save</button><span class="hint" id="stMsg" role="status" aria-live="polite"></span></div>
+  </section>
+
+  <section class="section panel" id="diag">
+    <div class="section-head"><h2>Diagnostics</h2><span class="spacer"></span>
+      <a href="/health">Health page (camera, server, network, screens) →</a></div>
+    <div class="row">
+      <select id="lCam" aria-label="Camera"><option value="">All cameras</option></select>
+      <select id="lLevel" aria-label="Level"><option value="">All levels</option><option value="WARNING">Warnings and errors</option>
+        <option value="ERROR">Errors only</option></select>
+      <input type="text" id="lFind" placeholder="Filter text" class="grow" aria-label="Filter text">
+      <label class="check" style="margin:0 !important"><input type="checkbox" id="lAuto"> Auto-refresh</label>
+      <button id="lRefresh">Refresh</button><button id="lCopy">Copy</button>
+    </div>
+    <pre class="logbox" id="logBox">Loading…</pre>
+    <p class="hint">The last few hundred lines of the streaming and web services. Passwords, tokens and Ring sign-in details are never logged.</p>
+    <div class="row">
+      <button id="stRun">Run self-test</button>
+      <button id="dReport">Copy debug report</button>
+      <span class="hint" id="dMsg" role="status" aria-live="polite"></span>
+    </div>
+    <pre class="logbox" id="stOut" hidden></pre>
   </section>
 </main>
 <script src="/static/common.js"></script>

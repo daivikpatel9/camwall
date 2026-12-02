@@ -14,6 +14,9 @@
 //   CamPlayer.getStats() -> Promise<{camId: {width, height, fps, kbps}}>
 //   CamPlayer.connected() -> true once the signalling server welcomed us
 //   CamPlayer.updateCameras(list)   refresh /api/config cameras (on_demand flags)
+//   CamPlayer.healthStats() -> Promise<[tile report]>  playback numbers per camera for
+//        POST /api/health/screen (packets lost, jitter, freezes, decoder, RTT, ...)
+//   CamPlayer.peer() -> this page's signalling peer id (also used for size hints), or null
 "use strict";
 var CamPlayer = (function () {
   const BACKOFF_MIN = 1000, BACKOFF_MAX = 15000;
@@ -600,6 +603,76 @@ var CamPlayer = (function () {
   }
 
   function connected() { return !!peerId; }
+  function peer() { return peerId; }
+
+  // ------------------------------------------------------------ health report
+  function num(v) { return typeof v === "number" && isFinite(v) ? v : null; }
+  function rnd(v, d) {
+    if (v == null) return null;
+    const f = Math.pow(10, d || 0);
+    return Math.round(v * f) / f;
+  }
+
+  // One getStats() per session; deltas against the previous health call
+  // (kept apart from getStats()'s own overlay numbers). Never rejects.
+  function healthStats() {
+    const out = [];
+    const jobs = Object.keys(sessions).map(function (cam) {
+      const s = sessions[cam];
+      if (!s || s.closed || !s.pc || !s.pc.getStats) return null;
+      let p;
+      try { p = s.pc.getStats(); } catch (e) { return null; }
+      if (!p || !p.then) return null;
+      return p.then(function (report) {
+        const byId = {};
+        let r = null, pair = null, transportPair = null;
+        report.forEach(function (x) {
+          byId[x.id] = x;
+          if (x.type === "inbound-rtp" && (x.kind || x.mediaType) === "video") r = x;
+          else if (x.type === "candidate-pair" && x.state === "succeeded" && (x.nominated || x.selected)) pair = pair || x;
+          else if (x.type === "transport" && x.selectedCandidatePairId) transportPair = x.selectedCandidatePairId;
+        });
+        if (transportPair && byId[transportPair]) pair = byId[transportPair];
+        if (!r) return;
+        const now = num(r.timestamp) || Date.now();
+        const prev = s.prevHealth;
+        const cur = { t: now, bytes: num(r.bytesReceived), lost: num(r.packetsLost), recv: num(r.packetsReceived),
+          frames: num(r.framesDecoded) };
+        s.prevHealth = cur;
+        const dt = prev ? (now - prev.t) / 1000 : 0;
+        const delta = function (k) {
+          return prev && dt > 0 && cur[k] != null && prev[k] != null ? Math.max(0, cur[k] - prev[k]) : null;
+        };
+        const dLost = delta("lost"), dRecv = delta("recv"), dBytes = delta("bytes"), dFrames = delta("frames");
+        let w = num(r.frameWidth), h = num(r.frameHeight);
+        if (!w) {
+          for (let i = 0; i < tiles.length; i++) {
+            if (tiles[i].cam === cam && tiles[i].video.videoWidth) { w = tiles[i].video.videoWidth; h = tiles[i].video.videoHeight; }
+          }
+        }
+        const jbd = num(r.jitterBufferDelay), jbn = num(r.jitterBufferEmittedCount);
+        const local = pair && byId[pair.localCandidateId];
+        const rtt = pair ? num(pair.currentRoundTripTime) : null;
+        out.push({
+          cam: cam, w: w || null, h: h || null,
+          fps: num(r.framesPerSecond) != null ? rnd(r.framesPerSecond, 1) : dFrames != null ? rnd(dFrames / dt, 1) : null,
+          kbps: dBytes != null ? Math.round(dBytes * 8 / dt / 1000) : null,
+          lost: cur.lost,
+          lost_pct: dLost != null && dRecv != null && dLost + dRecv > 0 ? rnd(100 * dLost / (dLost + dRecv), 2)
+            : (dLost === 0 ? 0 : null),
+          jitter_ms: num(r.jitter) != null ? rnd(r.jitter * 1000, 1) : null,
+          jb_delay_ms: jbd != null && jbn ? rnd(jbd / jbn * 1000, 1) : null,
+          dropped: num(r.framesDropped), decoded: cur.frames,
+          freezes: num(r.freezeCount), freeze_s: num(r.totalFreezesDuration) != null ? rnd(r.totalFreezesDuration, 1) : null,
+          nack: num(r.nackCount), pli: num(r.pliCount),
+          decoder: typeof r.decoderImplementation === "string" ? r.decoderImplementation.slice(0, 60) : null,
+          rtt_ms: rtt != null ? Math.round(rtt * 1000) : null,
+          cand: local && typeof local.candidateType === "string" ? local.candidateType : null,
+        });
+      }, function () {});
+    });
+    return Promise.all(jobs).then(function () { return out; }, function () { return out; });
+  }
 
   // Fresh camera list (e.g. a discovered Ring camera became on-demand).
   function updateCameras(list) {
@@ -608,5 +681,6 @@ var CamPlayer = (function () {
   }
 
   return { init: init, attach: attach, detach: detach, setTiles: setTiles, stopAll: stopAll,
-    getStats: getStats, connected: connected, updateCameras: updateCameras, disconnect: disconnect, wsUrl: wsUrl };
+    getStats: getStats, connected: connected, updateCameras: updateCameras, disconnect: disconnect, wsUrl: wsUrl,
+    healthStats: healthStats, peer: peer };
 })();

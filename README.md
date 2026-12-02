@@ -428,6 +428,54 @@ Home Assistant's Ring integration sends (receive-only audio + H.264 video).
 The Ring section of the *Cameras* page shows the state of both Ring links:
 broker connected, signed in, waiting for a code, last error.
 
+### Ring options, waking and stills
+
+- **Global** (Ring section of the *Cameras* page): preferred source (ring-mqtt
+  or built-in), automatic fallback to the other source after N failures, idle
+  stop, snapshot intervals (mains / battery), cameras to include or exclude,
+  STUN server (empty = Ring's own Kinesis STUN server), battery wake limits
+  (minimum gap between wakes, maximum live seconds per hour).
+- **Per camera** (⋯ > *Options*): name, source, on demand vs always on
+  (always on drains batteries), live-view test with timed stages, new
+  snapshot, wake / retry / stop, live statistics, device info (battery, Wi-Fi),
+  light, siren (asks first) and motion detection.
+- Battery cameras are only woken when a visible screen shows them ("waking…"
+  on the tile; slow wakes are tolerated) and released when the page is hidden,
+  idle or closed. They are never woken just for a still: camwall uses the
+  picture Ring already stores (motion events, the Ring app's *Snapshot
+  Capture*) unless you opt in to a battery snapshot interval (minimum 10 min).
+- Built-in live view now offers separate (non-bundled) audio/video lines,
+  like ring-client-api; the previous bundled offer could make Ring reject the
+  video line for every camera.
+
+### Still pictures (all cameras)
+
+Every camera keeps its latest still under `<data>/snapshots/` (survives
+restarts). The wall shows it at once and fades the live video in over it, and
+falls back to it with a small badge (waking / reconnecting / offline, age when
+old) whenever video stops. Sources: frames sampled from live video (default
+every 10 s), Ring's stored pictures, or an HTTP snapshot address per RTSP
+camera (`reolink` builds Reolink's `cmd=Snap` address from the RTSP URL;
+credentials stay on the server). Settings: *Settings > Still pictures* and
+*Still picture* in each camera's form (source, interval, off, *Test snapshot*).
+
+## Diagnostics and Health
+
+- Camera cards and wall tiles show *why* a camera fails (wrong password,
+  camera offline, Ring refused, …), the failure count and "retrying in N s",
+  with *Retry now*; saved RTSP cameras have *Test* using the stored password.
+  RTSP passwords with `@ : / # ? % &` or spaces are encoded once automatically.
+- *Settings > Diagnostics*: recent log lines of both services (passwords,
+  tokens and Ring credentials are removed), camera filter, copy, and *Run
+  self-test* (builds its own test pipelines; running cameras are untouched).
+- *Health* page: per-camera ingest (fps, bitrate, gaps, stalls, keyframes),
+  server CPU / RAM / GPU, what each wall screen reports (decoded and dropped
+  frames, jitter), plain-language verdicts on which side misbehaves, and *Copy
+  debug report*. GPU busy % needs `intel_gpu_top` and the `PERFMON`
+  capability (see `docker-compose.yml`); without it the GPU column is blank.
+- Home Assistant (MQTT) also gets per-camera state, battery, Wi-Fi and last
+  error sensors, *Wake* / *Retry* buttons, and server CPU / GPU sensors.
+
 ## Home Assistant (MQTT)
 
 Set up the link in *Settings > Home Assistant*: switch it on, the broker's

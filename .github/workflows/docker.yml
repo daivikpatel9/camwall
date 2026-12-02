@@ -31,6 +31,8 @@ jobs:
           python-version: "3.12"     # what the image (Alpine 3.23) runs
       - name: Streamer unit tests
         run: python -m unittest discover -s streamer
+      - name: Web service unit tests
+        run: python -m unittest discover -s web/tests
       - name: Web service, configuration by environment variables
         run: python -I web/tests/test_envconfig.py
 

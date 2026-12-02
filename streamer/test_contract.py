@@ -94,6 +94,51 @@ class WebWrittenSettingsAreApplied(unittest.TestCase):
                      {"mqtt": True, "direct": True, "prefer": "direct", "exclude": ["Chime", "x" * 100]}):
             self.roundtrip(ring=ring)
 
+    def test_ring_options(self):
+        cams = {"ring_aabb": {"name": "Porch", "always_on": True, "source": "mqtt", "snapshot_seconds": 0,
+                              "wake_min_gap_seconds": 3600, "max_live_seconds_per_hour": 0},
+                "ring_cc": {"name": "", "always_on": False, "source": "auto", "snapshot_seconds": 86400,
+                            "wake_min_gap_seconds": None, "max_live_seconds_per_hour": None}}
+        for ring in ({"cameras": cams}, {"fallback": False, "fallback_after": 20},
+                     {"fallback_after": 1, "wake_min_gap_seconds": 0, "battery_max_live_seconds_per_hour": 3600},
+                     {"stun_server": "stun://stun.l.google.com:19302"}, {"stun_server": ""}):
+            parts, _ = self.roundtrip(ring=ring)
+            self.assertIsNotNone(parts, ring)
+        parts, _ = self.roundtrip(ring={"cameras": cams})
+        self.assertEqual(parts["ring"]["cameras"]["ring_aabb"]["source"], "mqtt")
+        for bad in ({"cameras": {"ring_x": {"snapshot_seconds": 5}}}, {"cameras": {"bad id": {}}},
+                    {"fallback_after": 0}, {"stun_server": "stun.l.google.com"}):
+            data, errs = self.web.validate(dict(self.web.DEFAULTS, ring=dict(self.web.DEFAULTS["ring"], **bad)))
+            self.assertTrue(errs, bad)
+
+    def test_stills(self):
+        base = {"id": "door", "name": "Door", "url": "rtsp://admin:p%40ss@10.0.0.2:554/h264Preview_01_main"}
+        goods = [dict(base, still_source=src, still_seconds=secs, snapshot_url=url)
+                 for src, secs, url in (("auto", None, ""), ("http", 10, "reolink"), ("off", 0, ""),
+                                        ("live", 86400, "http://u:p%40w@10.0.0.2/cgi-bin/api.cgi?cmd=Snap"),
+                                        ("auto", None, "https://cam.local/snap.jpg"))]
+        for cam in goods:
+            parts, _ = self.roundtrip(cameras=[cam])
+            self.assertIsNotNone(parts, cam)
+            got = parts["cameras"][0]
+            self.assertEqual((got["still_source"], got["still_seconds"], got["snapshot_url"]),
+                             (cam["still_source"], cam["still_seconds"], cam["snapshot_url"]))
+        for st in ({"live_sample_seconds": 2, "http_seconds": 10}, {"live_sample_seconds": 0, "http_seconds": 0}):
+            parts, _ = self.roundtrip(stills=st)
+            self.assertEqual(parts["stills"], st)
+        parts, _ = self.roundtrip(ring={"passive_snapshot_seconds": 60})
+        self.assertEqual(parts["ring"]["passive_snapshot_seconds"], 60)
+        for bad in ({"still_source": "x"}, {"still_seconds": 5}, {"snapshot_url": "ftp://x"}):
+            _, errs = self.web.validate(dict(self.web.DEFAULTS, cameras=[dict(base, **bad)]))
+            self.assertTrue(errs, bad)
+            _, serrs = settings.normalize({"version": 1, "cameras": [dict(base, **bad)]})
+            self.assertTrue(settings.fatal(serrs), bad)
+        for bad in ({"live_sample_seconds": 1}, {"http_seconds": 5}, {"nope": 1}):
+            _, errs = self.web.validate(dict(self.web.DEFAULTS, stills=bad))
+            self.assertTrue(errs, bad)
+            _, serrs = settings.normalize({"version": 1, "stills": bad})
+            self.assertTrue(settings.fatal(serrs), bad)
+
     def test_mqtt(self):
         self.roundtrip(mqtt={"enabled": True, "host": "ha.local", "port": 65535, "username": "u", "password": "p"})
 

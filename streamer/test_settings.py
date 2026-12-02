@@ -46,7 +46,8 @@ class NormalizeTests(unittest.TestCase):
         self.assertEqual(errors, [])
         self.assertEqual(parts["cameras"], [{"id": "driveway", "name": "Driveway", "url": EXAMPLE["cameras"][0]["url"],
                                              "codec": "auto", "max_bitrate": None, "fps": None, "on_demand": False,
-                                             "idle_stop_seconds": 20.0}])
+                                             "idle_stop_seconds": 20.0, "still_source": "auto",
+                                             "still_seconds": None, "snapshot_url": ""}])
         self.assertIsNone(parts["mqtt"])
         self.assertEqual(parts["encoder"]["element"], "vah264lpenc")       # "" = default for the mode
         self.assertEqual(parts["ring"]["idle_stop_seconds"], 20.0)

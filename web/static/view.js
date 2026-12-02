@@ -3,12 +3,18 @@
 // /d/<name> uses it with the name from the URL only: nothing here reads or
 // writes localStorage, sessionStorage or cookies, and it never navigates away.
 // /device uses it for whatever profile the device is bound to.
+// A page that is hidden (screen off, tab in the background) for HIDDEN_STOP_MS
+// stops its cameras like the idle page does (empty size hint), and restarts
+// them when it is visible again.
 // ES2017 only (old Android WebViews): no ?. / ?? / replaceAll / Array.at.
 "use strict";
 var CamView = (function () {
   const query = parseQuery();
   const DEMO = query.demo === "1";
   const STATS = query.stats === "1";
+  const HEALTH_EVERY = 5000;       // playback report to /api/health/screen (?stats=1 or a /device screen)
+  const CONFIG_EVERY = 12000;      // camera states (waking / error reasons) while a tile is not playing
+  const HIDDEN_STOP_MS = 10000;    // page hidden this long: stop the cameras (releases on-demand demand)
   const Player = DEMO ? CamDemo : CamPlayer;
   let playerStarted = false;
 
@@ -121,6 +127,8 @@ var CamView = (function () {
     let loadSeq = 0, loadRetry = null;
     let es = null, esRetry = null, esOpened = 0;
     let resizeTimer = null, statsTimer = null, reportTimer = null;
+    let hiddenTimer = null, pausedForHidden = false, cfgTimer = null;
+    let healthTimer = null, rafId = null, rafLast = 0, longFrames = 0, maxGap = 0;
 
     function setMessage(text, link, linkText, quiet) {
       messageEl.className = quiet ? "quiet" : "";
@@ -156,7 +164,9 @@ var CamView = (function () {
         if (saved && Array.isArray(saved.tiles) && !saved.tiles.length) {
           setMessage(`Profile "${name}" has no cameras yet.`, "/edit/" + encodeURIComponent(name), "Open the editor", true);
         } else setMessage("");
-        const json = JSON.stringify(saved) + JSON.stringify(config.cameras || []);
+        // Only the stable camera fields: state / error / stage change all the time
+        // and must not rebuild the wall.
+        const json = JSON.stringify(saved) + JSON.stringify(stableCams(config.cameras || []));
         if (!layout || json !== layoutJson) {
           layoutJson = json;
           layout = normalizeLayout(saved);
@@ -214,9 +224,13 @@ var CamView = (function () {
         video.style.position = "absolute";
         video.style.background = layout.background;
         el.appendChild(video);
-        // Still picture over the (not yet playing) video; hidden while frames flow.
+        // Still picture in the video's exact box (same crop/fit/zoom): shown at
+        // once, faded out while frames flow, back when they stop.
         const info = t.camera ? cameraInfo(t.camera) : null;
-        const snap = t.camera ? makeSnapshot(t.camera, !!(info && info.has_snapshot)) : null;
+        const entryRef = {};
+        const snap = t.camera ? makeSnapshot(t.camera, !!(info && info.has_snapshot), {
+          onChange: function () { if (entryRef.e && entryRef.e.onState) entryRef.e.onState.refresh(); },
+        }) : null;
         if (snap) el.appendChild(snap.img);
         const status = document.createElement("div");
         status.className = "status";
@@ -235,6 +249,7 @@ var CamView = (function () {
         }
         canvasEl.appendChild(el);
         const entry = { tile: t, el: el, video: video, status: status, stats: stats, snap: snap };
+        entryRef.e = entry;
         wall.push(entry);
         placeTile(entry);
         const onShape = function () { placeTile(entry); learnShape(t.camera, video); };
@@ -245,6 +260,12 @@ var CamView = (function () {
       if (idleFrame && idleSrc !== layout.idle_url && layout.idle_url) setIdleSrc(layout.idle_url);
       applyTransform();
       mode = "";  // force the next applyMode to re-attach
+    }
+
+    function stableCams(list) {
+      return list.map(function (c) {
+        return [c.id, c.name, c.kind, !!c.on_demand, c.width, c.height, c.battery];   // (stills load by themselves)
+      });
     }
 
     // ---- picture shape: zoom / focal point / letterbox alignment per tile
@@ -284,20 +305,59 @@ var CamView = (function () {
       updateHints();
     }
 
+    // The returned handler re-renders with fresh camera info on .refresh()
+    // (after /api/config was polled again).
     function stateHandler(el, status, cam, snap) {
       const label = camNames[cam] || cam;
-      const info = cameraInfo(cam);
-      // On-demand cameras (Ring) are not running until someone looks: that is
-      // normal, so they get a calm word instead of an error.
-      const texts = info && info.on_demand
-        ? { waiting: "standby", connecting: "starting", stalled: "starting", error: "standby" }
-        : { waiting: "offline", connecting: "connecting", stalled: "reconnecting", error: "no connection" };
-      return function (state, detail) {
+      let last = null;
+      const fn = function (state, detail) {
+        last = [state, detail];
         const playing = state === "playing";
         if (snap) snap.setPlaying(playing);
-        el.className = el.className.replace(/\s*\bplaying\b/g, "") + (playing ? " playing" : "");
-        status.textContent = playing ? "" : label + " · " + (texts[state] || detail || state);
+        // With a still on screen the state is a small corner badge (plus the
+        // picture's age when it is old) instead of a centred line.
+        const still = !playing && !!snap && snap.shown();
+        el.className = el.className.replace(/\s*\b(playing|still)\b/g, "") + (playing ? " playing" : "") +
+          (still ? " still" : "");
+        if (playing) { status.textContent = ""; return; }
+        const info = cameraInfo(cam);
+        const age = still && info ? stillAge(info.still_at) : "";
+        status.textContent = (still ? "" : label + " · ") + tileText(cam, state, detail) + (age ? " · " + age + " ago" : "");
       };
+      fn.refresh = function () { if (last) fn(last[0], last[1]); };
+      fn.playing = function () { return !!last && last[0] === "playing"; };
+      return fn;
+    }
+
+    function shortText(s, n) {
+      s = String(s || "");
+      return s.length > n ? s.slice(0, n - 1) + "\u2026" : s;
+    }
+
+    // Tile status line: the server's reason when the camera is in error, "waking"
+    // while an on-demand (Ring) camera starts, else the player's own state.
+    function tileText(cam, state, detail) {
+      const info = cameraInfo(cam);
+      if (info && info.state === "error" && info.error) return shortText(info.error, 40);
+      if (info && info.on_demand) {
+        if (state === "connecting" || state === "stalled" || state === "waiting") {
+          if (info.state === "waking") return info.battery === true ? "waking camera\u2026" : "waking\u2026";
+          if (info.state === "starting") {
+            if (info.stage && info.stage !== "live") return shortText(info.stage, 30) + "\u2026";
+            if (info.battery === true) return "waking camera\u2026";
+          }
+        }
+        // Not running until someone looks: that is normal, so a calm word instead of an error.
+        const calm = { waiting: "standby", connecting: "starting", stalled: "starting", error: "standby" };
+        return calm[state] || detail || state;
+      }
+      const texts = { waiting: "offline", connecting: "connecting", stalled: "reconnecting", error: "no connection" };
+      return texts[state] || detail || state;
+    }
+
+    function eachHandler(fn) {
+      for (let i = 0; i < wall.length; i++) if (wall[i].onState) fn(wall[i].onState);
+      if (single && single.cam && single.onState) fn(single.onState);
     }
 
     function applyTransform() {
@@ -325,6 +385,10 @@ var CamView = (function () {
       const m = effectiveMode();
       if (!m) return;
       if (m === mode && !force) return;
+      if (pausedForHidden && !pageVisible()) {
+        mode = "";          // hidden: nothing to show; applied for real when visible again
+        return;
+      }
       mode = m;
       updateIdleMsg();
       if (m === "idle") {
@@ -349,7 +413,10 @@ var CamView = (function () {
         canvasEl.style.visibility = "visible";
         for (let i = 0; i < wall.length; i++) {
           const w = wall[i];
-          if (w.tile.camera) Player.attach(w.video, w.tile.camera, stateHandler(w.el, w.status, w.tile.camera, w.snap));
+          if (w.tile.camera) {
+            w.onState = stateHandler(w.el, w.status, w.tile.camera, w.snap);
+            Player.attach(w.video, w.tile.camera, w.onState);
+          }
         }
         hideSingle();
       } else {
@@ -359,6 +426,8 @@ var CamView = (function () {
       }
       camerasRunning = true;
       startStats();
+      startHealth();
+      startConfigPoll();
       updateHints();
     }
 
@@ -434,9 +503,12 @@ var CamView = (function () {
         single.el.className = "";
         if (single.snap) { single.snap.destroy(); single.el.removeChild(single.snap.img); }
         const info = cameraInfo(cam);
-        single.snap = makeSnapshot(cam, !!(info && info.has_snapshot));
+        single.snap = makeSnapshot(cam, !!(info && info.has_snapshot), {
+          onChange: function () { if (single && single.onState) single.onState.refresh(); },
+        });
         single.el.insertBefore(single.snap.img, single.status);
-        Player.attach(single.video, cam, stateHandler(single.el, single.status, cam, single.snap));
+        single.onState = stateHandler(single.el, single.status, cam, single.snap);
+        Player.attach(single.video, cam, single.onState);
       }
     }
 
@@ -455,8 +527,14 @@ var CamView = (function () {
         single.cam = null;
         if (single.snap) single.snap.setPlaying(true);
       }
-      for (let i = 0; i < wall.length; i++) if (wall[i].snap) wall[i].snap.setPlaying(true);
+      for (let i = 0; i < wall.length; i++) {
+        if (wall[i].snap) { wall[i].snap.setPlaying(true); wall[i].snap.suspend(); }
+      }
+      if (single && single.snap) single.snap.suspend();
       stopStats();
+      stopHealth();
+      clearInterval(cfgTimer);
+      cfgTimer = null;
     }
 
     // Device-pixel size of every camera on screen; largest wins per camera.
@@ -477,10 +555,12 @@ var CamView = (function () {
           const hs = LayoutMath.hintSize(t, shapeOf(t.camera, wall[i].video), scaleX, scaleY, dpr,
             c && c.width, c && c.height);
           put(t.camera, hs.w, hs.h, t.fit || "letterbox");
+          if (wall[i].snap) wall[i].snap.setWidth(hs.w);
         }
       } else if (mode.indexOf("camera:") === 0 && single) {
         const v = viewport();
         put(single.cam, v.w * dpr, v.h * dpr, "letterbox");
+        if (single.snap) single.snap.setWidth(v.w * dpr);
       }
       Player.setTiles(map);
     }
@@ -504,6 +584,114 @@ var CamView = (function () {
     function stopStats() {
       clearInterval(statsTimer);
       statsTimer = null;
+    }
+
+    // -------------------------------------------------------- camera states
+    // /api/config carries each camera's state, stage ("waking camera") and
+    // last error. Poll it while some tile is not playing, so the status line
+    // says why (and "waking" for slow Ring cameras).
+    function startConfigPoll() {
+      if (DEMO || cfgTimer) return;
+      cfgTimer = setInterval(function () {
+        if (destroyed || !camerasRunning || !pageVisible()) return;
+        let waiting = false;
+        eachHandler(function (h) { if (!h.playing()) waiting = true; });
+        if (!waiting) return;
+        api("config").then(function (cfg) {
+          if (destroyed || !cfg || !Array.isArray(cfg.cameras)) return;
+          const changed = JSON.stringify(stableCams(cfg.cameras)) !== JSON.stringify(stableCams(config.cameras || []));
+          if (changed) return reload();       // cameras or names changed: the normal path
+          config.cameras = cfg.cameras;
+          if (Player.updateCameras) Player.updateCameras(cfg.cameras);
+          eachHandler(function (h) { h.refresh(); });
+        }, function () {});
+      }, CONFIG_EVERY);
+    }
+
+    // -------------------------------------------------------- page visibility
+    function pageVisible() {
+      return document.visibilityState !== "hidden" && document.hidden !== true;
+    }
+
+    function onVisibility() {
+      if (destroyed) return;
+      if (!pageVisible()) {
+        if (!hiddenTimer && camerasRunning) {
+          hiddenTimer = setTimeout(function () {
+            hiddenTimer = null;
+            if (destroyed || pageVisible() || !camerasRunning) return;
+            sendHealth();          // a last report says "hidden"
+            pausedForHidden = true;
+            stopCameras();         // empty hint: the server may stop on-demand cameras
+          }, HIDDEN_STOP_MS);
+        }
+        return;
+      }
+      clearTimeout(hiddenTimer);
+      hiddenTimer = null;
+      if (pausedForHidden) {
+        pausedForHidden = false;
+        applyMode(true);
+      } else if (healthTimer) startRaf();
+    }
+    document.addEventListener("visibilitychange", onVisibility);
+
+    // -------------------------------------------------------- health report
+    // Small playback report every HEALTH_EVERY ms for the admin Health page.
+    // Only for ?stats=1 pages and registered screens (/device); errors ignored.
+    function healthWanted() {
+      return !DEMO && (STATS || opts.via === "device") && !!Player.healthStats && !!Player.peer && !!window.fetch;
+    }
+    function startHealth() {
+      if (healthTimer || !healthWanted()) return;
+      healthTimer = setInterval(sendHealth, HEALTH_EVERY);
+      startRaf();
+    }
+    function stopHealth() {
+      clearInterval(healthTimer);
+      healthTimer = null;
+      stopRaf();
+    }
+    function rafLoop(t) {
+      rafId = null;
+      if (!healthTimer || !pageVisible()) { rafLast = 0; return; }
+      if (rafLast) {
+        const gap = t - rafLast;
+        if (gap > 50) longFrames++;
+        if (gap > maxGap) maxGap = gap;
+      }
+      rafLast = t;
+      rafId = window.requestAnimationFrame(rafLoop);
+    }
+    function startRaf() {
+      if (rafId !== null || !window.requestAnimationFrame) return;
+      rafLast = 0;
+      rafId = window.requestAnimationFrame(rafLoop);
+    }
+    function stopRaf() {
+      if (rafId !== null && window.cancelAnimationFrame) window.cancelAnimationFrame(rafId);
+      rafId = null;
+      rafLast = 0;
+    }
+    function sendHealth() {
+      if (destroyed || !healthWanted()) return;
+      const peer = Player.peer();
+      if (!peer) return;
+      Player.healthStats().then(function (tiles) {
+        const nav = window.navigator || {};
+        const body = {
+          peer: peer, display: name, device: opts.device || null,
+          ua: String(nav.userAgent || "").slice(0, 300), visible: pageVisible(),
+          mem_gb: typeof nav.deviceMemory === "number" ? nav.deviceMemory : null,
+          cores: typeof nav.hardwareConcurrency === "number" ? nav.hardwareConcurrency : null,
+          long_frames: longFrames, max_frame_gap_ms: maxGap ? Math.round(maxGap) : null,
+          tiles: tiles || [],
+        };
+        longFrames = 0;
+        maxGap = 0;
+        return fetch("/api/health/screen", { method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body) });
+      }).then(function () {}, function () {});
     }
 
     // -------------------------------------------------------- popups
@@ -601,7 +789,11 @@ var CamView = (function () {
       clearTimeout(loadRetry); clearTimeout(idleStopTimer); clearTimeout(esRetry);
       clearTimeout(resizeTimer); clearTimeout(reportTimer); clearTimeout(idleTimer);
       clearInterval(recycle);
+      clearTimeout(hiddenTimer);
+      clearInterval(cfgTimer);
+      document.removeEventListener("visibilitychange", onVisibility);
       stopStats();
+      stopHealth();
       window.removeEventListener("resize", onResize);
       if (relayouts.indexOf(relayout) >= 0) relayouts.splice(relayouts.indexOf(relayout), 1);
       if (es) { es.onmessage = es.onerror = es.onopen = null; es.close(); es = null; }

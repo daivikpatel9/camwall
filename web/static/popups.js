@@ -102,7 +102,7 @@ async function refresh() {
     } }, "Test 10 s");
     const off = el("button", { class: "ghost", onclick: async () => { await api(`popups/${p.id}/off`, { method: "POST" }); refresh(); } }, "Turn off");
     const del = el("button", { class: "ghost danger", onclick: async () => {
-      if (!confirm(`Delete popup "${p.id}"? Its Home Assistant switch is removed too.`)) return;
+      if (!await askUser(`Delete popup "${p.id}"? Its Home Assistant switch is removed too.`, { danger: true, ok: "Delete" })) return;
       await api("popups/" + p.id, { method: "DELETE" });
       if (editing === p.id) fill(null);
       refresh();
@@ -122,13 +122,14 @@ $("pnew").onclick = () => { fill(null); $("form").scrollIntoView({ behavior: "sm
 $("form").onsubmit = async (e) => {
   e.preventDefault();
   const id = $("pid").value.trim();
-  try {
-    const p = await api("popups/" + id, { method: "PUT", body: JSON.stringify(formData()) });
+  const p = await withBusy(e.submitter || $("form").querySelector("button.primary"),
+    () => api("popups/" + id, { method: "PUT", body: JSON.stringify(formData()) }),
+    { onError: (err) => { $("pmsg").textContent = "Not saved: " + errText(err); } });
+  if (p) {
     fill(p);
     $("pmsg").textContent = "Saved.";
+    toast(`Popup “${id}” saved.`, "ok");
     refresh();
-  } catch (err) {
-    $("pmsg").textContent = "Save failed: " + err.message;
   }
 };
 
@@ -139,5 +140,5 @@ $("form").onsubmit = async (e) => {
   } catch { /* older server */ }
   fill(null);
   refresh();
-  setInterval(refresh, 5000);
+  every(5000, refresh);
 })();

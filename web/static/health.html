@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Camwall health</title>
+<link rel="stylesheet" href="/static/style.css">
+<style>@view-transition { navigation: auto; }</style>
+</head>
+<body class="admin">
+<main class="page wide-page">
+  <section class="section">
+    <div class="section-head"><h2>Health</h2><span class="spacer"></span>
+      <span class="hint" id="hUpdated"></span>
+      <label class="check" style="margin:0 !important"><input type="checkbox" id="hAuto" checked> Auto-refresh</label>
+      <button id="hReport">Copy debug report</button></div>
+    <p class="hint" id="hMsg">Which side is acting up: the camera, this server, the network, or the screen. History covers the last 10 minutes.</p>
+    <div id="verdicts" class="verdicts"></div>
+  </section>
+  <section class="section">
+    <div class="section-head"><h2>Server</h2></div>
+    <div id="server" class="health-grid"></div>
+  </section>
+  <section class="section">
+    <div class="section-head"><h2>Cameras (ingest)</h2></div>
+    <div class="table-wrap"><table class="htable" id="cameras"></table></div>
+  </section>
+  <section class="section">
+    <div class="section-head"><h2>Screens</h2></div>
+    <div id="screens" class="stack"></div>
+    <p class="hint">Screens report here while they show cameras (registered devices, or a wall page opened with <code>?stats=1</code>).</p>
+  </section>
+</main>
+<script src="/static/common.js"></script>
+<script src="/static/admin.js"></script>
+<script src="/static/health.js"></script>
+</body>
+</html>

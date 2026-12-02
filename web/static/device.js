@@ -52,7 +52,7 @@
     if (want !== viewName) {
       if (view) { view.destroy(); view = null; }
       viewName = want;
-      if (viewName) view = CamView.create(viewName, { report: false, via: "device" });
+      if (viewName) view = CamView.create(viewName, { report: false, via: "device", device: (d.name || d.id || null) });
     }
     if (viewName) waitEl.style.display = "none";
     else showWaiting(d);

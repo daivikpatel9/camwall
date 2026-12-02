@@ -297,36 +297,88 @@ class Registry:
         self._sources: dict[str, dict[str, Entry]] = {"ring-mqtt": {}, "ring": {}}
         self._merged: list[Entry] = []
         self._warned: set = set()
+        self.overrides: dict[str, dict] = {}     # ring.cameras settings per camera id
+        self.fallback: dict[str, str] = {}       # runtime source switch after failures
         self._merged = self._merge()
 
     def _excluded(self, e: Entry) -> bool:
         return bool(self.exclude) and (e.id.lower() in self.exclude or e.name.strip().lower() in self.exclude
                                        or (e.device_id or "").lower() in self.exclude)
 
+    def _preferred(self, cid: str) -> str:
+        """"ring-mqtt" or "ring": runtime fallback, then the camera's own source
+        setting, then the global prefer."""
+        p = self.fallback.get(cid) or self.overrides.get(cid, {}).get("source") or "auto"
+        if p == "auto":
+            p = self.prefer
+        return "ring-mqtt" if p == "mqtt" else "ring"
+
     def _merge(self) -> list[Entry]:
         out = list(self._config)
         taken = {e.id for e in out}
-        first, second = ("ring-mqtt", "ring") if self.prefer == "mqtt" else ("ring", "ring-mqtt")
         ring: dict[str, Entry] = {}
-        for kind in (first, second):
-            for cid, e in self._sources[kind].items():
-                if cid in taken:
-                    if self.log and (kind, cid) not in self._warned:
-                        self._warned.add((kind, cid))
-                        self.log(f"{kind}: camera id {cid} is already used by a camera on the "
-                                 "Cameras page; that one wins")
-                    continue
-                if cid in ring:
-                    # already provided by the preferred source; keep a known
-                    # battery flag if the preferred source does not know it
-                    if ring[cid].battery is None and e.battery is not None:
-                        ring[cid] = replace(ring[cid], battery=e.battery)
-                    continue
-                if self._excluded(e):
-                    continue
-                ring[cid] = e
+        ids = []
+        for kind in ("ring-mqtt", "ring"):
+            for cid in self._sources[kind]:
+                if cid not in ids:
+                    ids.append(cid)
+        for cid in ids:
+            first = self._preferred(cid)
+            second = "ring" if first == "ring-mqtt" else "ring-mqtt"
+            a, b = self._sources[first].get(cid), self._sources[second].get(cid)
+            e = a or b
+            if cid in taken:
+                kind = e.kind
+                if self.log and (kind, cid) not in self._warned:
+                    self._warned.add((kind, cid))
+                    self.log(f"{kind}: camera id {cid} is already used by a camera on the "
+                             "Cameras page; that one wins")
+                continue
+            if a is not None and b is not None and a.battery is None and b.battery is not None:
+                # keep a known battery flag if the preferred source does not know it
+                e = replace(a, battery=b.battery)
+            if self._excluded(e):
+                continue
+            o = self.overrides.get(cid) or {}
+            if o.get("name"):
+                e = replace(e, name=o["name"])
+            if o.get("always_on"):
+                e = replace(e, on_demand=False)
+            ring[cid] = e
         out += sorted(ring.values(), key=lambda e: (e.name.lower(), e.id))
         return out
+
+    def discovered(self) -> list[dict]:
+        """Every Ring camera any source knows, excluded ones included."""
+        with self._lock:
+            seen: dict[str, dict] = {}
+            for kind in ("ring-mqtt", "ring"):
+                for cid, e in self._sources[kind].items():
+                    d = seen.setdefault(cid, {"id": cid, "name": e.name, "sources": [], "battery": e.battery,
+                                              "device_id": e.device_id})
+                    d["sources"].append(kind)
+                    if d["battery"] is None:
+                        d["battery"] = e.battery
+            for d in seen.values():
+                d["excluded"] = self._excluded(Entry(id=d["id"], name=d["name"], kind="ring",
+                                                     device_id=d["device_id"]))
+        return sorted(seen.values(), key=lambda d: (d["name"].lower(), d["id"]))
+
+    def sources_of(self, cid: str) -> list[str]:
+        with self._lock:
+            return [k for k in ("ring", "ring-mqtt") if cid in self._sources[k]]
+
+    def set_overrides(self, overrides: dict) -> bool:
+        return self._update(lambda: setattr(self, "overrides", dict(overrides or {})))
+
+    def set_fallback(self, cid: str, source: str | None) -> bool:
+        """source "mqtt" / "direct" (runtime switch after failures), None = clear."""
+        def f():
+            if source:
+                self.fallback[cid] = source
+            else:
+                self.fallback.pop(cid, None)
+        return self._update(f)
 
     def set_config(self, entries) -> bool:
         """Replace the configured (rtsp) cameras (settings reload)."""

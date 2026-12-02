@@ -12,6 +12,7 @@ async function poll() {
   try {
     const d = await api("overview");
     const json = JSON.stringify(d);
+    try { sessionStorage.setItem("swr:overview", json); } catch { /* storage off */ }
     if (json === lastJson) return;
     data = d;
     if (busy || devicesEl.contains(document.activeElement) || profilesEl.contains(document.activeElement)) return;
@@ -95,7 +96,7 @@ function deviceCard(d) {
 async function save(id, body) {
   try {
     await api("devices/" + encodeURIComponent(id), { method: "PUT", body: JSON.stringify(body) });
-  } catch (e) { alert(e.message); }
+  } catch (e) { toastError(e); }
   busy = false;
   lastJson = "";
   poll();
@@ -144,7 +145,7 @@ function openNewForm(card, d) {
 }
 
 async function forget(d) {
-  if (!confirm(`Forget ${deviceLabel(d)}? If it is still running it will register again as a new screen.`)) return;
+  if (!await askUser(`Forget ${deviceLabel(d)}? If it is still running it will register again as a new screen.`, { danger: true, ok: "Forget" })) return;
   await api("devices/" + encodeURIComponent(d.id), { method: "DELETE" });
   lastJson = "";
   poll();
@@ -191,18 +192,18 @@ function profileCard(p) {
 }
 
 async function duplicate(p) {
-  const name = (prompt(`Name for the copy of "${p.name}":`, p.name + "-copy") || "").trim();
+  const name = (await askText(`Name for the copy of "${p.name}":`, p.name + "-copy") || "").trim();
   if (!name) return;
   try {
     await api(`displays/${p.name}/duplicate`, { method: "POST", body: JSON.stringify({ name }) });
     lastJson = "";
     poll();
-  } catch (e) { alert(e.message); }
+  } catch (e) { toastError(e); }
 }
 
 async function removeProfile(p, bound) {
   const extra = bound.length ? `\n${bound.join(", ")} will go back to the waiting page.` : "";
-  if (!confirm(`Delete profile "${p.name}"? Screens using its permanent link will show "not found".${extra}`)) return;
+  if (!await askUser(`Delete profile "${p.name}"? Screens using its permanent link will show "not found".${extra}`, { danger: true, ok: "Delete" })) return;
   await api("displays/" + p.name, { method: "DELETE" });
   lastJson = "";
   poll();
@@ -310,7 +311,16 @@ if (/[?&]setup=1\b/.test(location.search)) {
   setupFull = true;
   setDismissed(false);   // "Setup guide" link on the Settings page
 } else pollSetup();
-setInterval(pollSetup, 10000);
+every(10000, pollSetup);
 
+// first paint from this tab's last answer (stale-while-revalidate), else skeletons
+try {
+  const cached = JSON.parse(sessionStorage.getItem("swr:overview") || "null");
+  if (cached) { data = cached; render(); }
+} catch { /* no cache */ }
+if (!lastJson && !devicesEl.children.length) {
+  devicesEl.replaceChildren(...skeleton(2, "row"));
+  profilesEl.replaceChildren(...skeleton(2, "card"));
+}
 poll();
-setInterval(poll, 3000);
+every(3000, poll);

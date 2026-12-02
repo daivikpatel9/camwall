@@ -5,6 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Camwall cameras</title>
 <link rel="stylesheet" href="/static/style.css">
+<style>@view-transition { navigation: auto; }</style>
 </head>
 <body class="admin">
 <main class="page">
@@ -38,6 +39,25 @@
       </div>
       <label class="switch"><input type="checkbox" id="cfOnDemand" data-path="cam.on_demand">
         <span>Only stream while watched<small>The camera connection is closed when no screen shows it (saves the camera and Wi-Fi).</small></span></label>
+      <details class="still-opts"><summary>Still picture (shown until the video plays)</summary>
+        <div class="form-grid">
+          <div class="field"><label for="cfStillSrc">Source</label>
+            <select id="cfStillSrc" data-path="cam.still_source">
+              <option value="auto">Automatic: live video, else the snapshot address</option>
+              <option value="live">Only from the live video</option>
+              <option value="http">Only the snapshot address</option>
+              <option value="off">Off</option></select></div>
+          <div class="field"><label for="cfStillSecs">Snapshot address refresh (s)</label>
+            <input type="number" id="cfStillSecs" data-path="cam.still_seconds" min="0" placeholder="300">
+            <p class="hint">While the video is not running. 0 = off; at least 10. Empty = the default.</p></div>
+        </div>
+        <div class="field"><label for="cfSnapUrl">Snapshot address (optional)</label>
+          <input type="text" id="cfSnapUrl" data-path="cam.snapshot_url" spellcheck="false" autocomplete="off"
+            placeholder="reolink, or http://user:password@camera/snapshot.jpg">
+          <p class="hint">"reolink" uses the camera's own snapshot command with the address and password above.
+            The password stays on the server. Without one, the last frame of the live video is kept.</p></div>
+        <div class="row"><button id="cfSnapTest" type="button">Test snapshot</button><span class="probe" id="cfSnapMsg"></span></div>
+      </details>
       <div class="row"><button class="primary" id="cfSave">Save camera</button><button id="cfTest">Test</button>
         <button class="ghost" id="cfCancel">Cancel</button><span class="probe" id="cfMsg"></span></div>
     </div>
@@ -52,7 +72,46 @@
           <span>Discover Ring cameras from ring-mqtt<small>Uses the Home Assistant MQTT broker above (Settings) and ring-mqtt's RTSP streams.</small></span></label>
         <label class="switch"><input type="checkbox" id="rDirect" data-path="ring.direct">
           <span>Built-in Ring sign-in<small>Camwall signs in to Ring itself, no ring-mqtt needed.</small></span></label>
-        <details class="advanced"><summary>ring-mqtt video address</summary>
+        <div class="form-grid">
+          <div class="field"><label for="rPrefer">Preferred source when a camera is found both ways</label>
+            <select id="rPrefer" data-path="ring.prefer"><option value="mqtt">ring-mqtt</option><option value="direct">Built-in sign-in (direct)</option></select></div>
+          <div class="field"><label for="rIdle">Stop after idle (seconds)</label>
+            <input type="number" id="rIdle" data-path="ring.idle_stop_seconds" min="0" max="3600" placeholder="20">
+            <p class="hint">How long a Ring camera keeps streaming after no screen shows it.</p></div>
+        </div>
+        <div class="field ring-discovered" id="rDiscoveredBox" hidden><label>Ring cameras to show</label>
+          <div id="rDiscovered" class="check-list"></div>
+          <p class="hint">Unticked cameras are hidden everywhere (no snapshots, no live view).</p></div>
+        <details class="advanced"><summary>Advanced</summary>
+          <div class="form-grid">
+            <div class="field"><label for="rSnap">Snapshot refresh, mains-powered (s)</label>
+              <input type="number" id="rSnap" data-path="ring.snapshot_seconds" min="0" placeholder="60">
+              <p class="hint">0 = off; at least 30.</p></div>
+            <div class="field"><label for="rBatSnap">Snapshot refresh, battery (s)</label>
+              <input type="number" id="rBatSnap" data-path="ring.battery_snapshot_seconds" min="0" placeholder="0">
+              <p class="hint warn-text">0 (default) = never wake the camera for a picture. At least 600: each
+                picture wakes the camera and uses its battery.</p></div>
+            <div class="field"><label for="rPassiveSnap">Ring's stored pictures, check every (s)</label>
+              <input type="number" id="rPassiveSnap" data-path="ring.passive_snapshot_seconds" min="0" placeholder="120">
+              <p class="hint">Reads the newest picture Ring already has (the camera's own Snapshot Capture, motion
+                and ding pictures). Never wakes a camera. 0 = off; at least 60.</p></div>
+            <div class="field"><label for="rStun">STUN server (direct live view)</label>
+              <input type="text" id="rStun" data-path="ring.stun_server" spellcheck="false" placeholder="stun://host:port">
+              <p class="hint">Empty = none. Used to find the public address for Ring's video.</p></div>
+            <div class="field"><label for="rFallbackAfter">Switch source after (failed starts)</label>
+              <input type="number" id="rFallbackAfter" data-path="ring.fallback_after" min="1" max="20" placeholder="3"></div>
+          </div>
+          <label class="switch"><input type="checkbox" id="rFallback" data-path="ring.fallback">
+            <span>Automatic fallback<small>When a camera is found both ways and its source keeps failing, try the other source (direct ↔ ring-mqtt).</small></span></label>
+          <div class="notice quiet">Battery cameras: every live view wakes the camera and costs battery. The limits below stop screens from waking one too often.</div>
+          <div class="form-grid">
+            <div class="field"><label for="rWakeGap">Minimum gap between wakes (s)</label>
+              <input type="number" id="rWakeGap" data-path="ring.wake_min_gap_seconds" min="0" max="3600" placeholder="30"></div>
+            <div class="field"><label for="rMaxLive">Battery: max live seconds per hour</label>
+              <input type="number" id="rMaxLive" data-path="ring.battery_max_live_seconds_per_hour" min="0" max="3600" placeholder="900">
+              <p class="hint">0 = unlimited.</p></div>
+          </div>
+          <h3 class="sub">ring-mqtt video address</h3>
           <div class="form-grid">
             <div class="field"><label for="rHost">Video host override</label><input type="text" id="rHost" data-path="ring.rtsp_host" placeholder="same as the broker"></div>
             <div class="field"><label for="rPort">Port</label><input type="number" id="rPort" data-path="ring.rtsp_port" placeholder="8554"></div>
@@ -64,6 +123,7 @@
     </div>
   </section>
 </main>
+<dialog id="camOpts" class="cam-dialog"></dialog>
 <script src="/static/common.js"></script>
 <script src="/static/admin.js"></script>
 <script src="/static/cameras.js"></script>

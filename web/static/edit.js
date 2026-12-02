@@ -179,7 +179,10 @@ function placeVideo(t, video) {
   const box = { left: p.x + "px", top: p.y + "px", width: p.w + "px", height: p.h + "px" };
   Object.assign(video.style, box, { objectFit: "fill" });
   const r = tileEls.get(t.id);
-  if (r && r.snap) Object.assign(r.snap.img.style, box);
+  if (r && r.snap) {
+    Object.assign(r.snap.img.style, box);
+    r.snap.setWidth(p.w * geo.px * (window.devicePixelRatio || 1));   // a tile-sized still, not the full picture
+  }
 }
 
 function sendHints() {

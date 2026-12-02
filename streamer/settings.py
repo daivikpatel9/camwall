@@ -2,7 +2,9 @@
 UI), validated and normalised for the streamer. Pure Python, unit tested.
 
   {"version": 1,
-   "cameras": [{"id", "name", "url", "codec", "max_bitrate", "fps", "on_demand", "idle_stop_seconds"}],
+   "cameras": [{"id", "name", "url", "codec", "max_bitrate", "fps", "on_demand", "idle_stop_seconds",
+                "still_source", "still_seconds", "snapshot_url"}],
+   "stills":  {"live_sample_seconds", "http_seconds"},
    "mqtt":    {"enabled", "host", "port", "username", "password", "discovery_prefix", "base_topic"},
    "ring":    {"mqtt", "mqtt_topic", "rtsp_host", "rtsp_port", "rtsp_user", "rtsp_password", "direct",
                "prefer", "idle_stop_seconds", "snapshot_seconds", "battery_snapshot_seconds", "exclude"},
@@ -33,6 +35,7 @@ import threading
 from urllib.parse import urlsplit
 
 from manager import RING_DEFAULTS, RingConfigError, parse_ring_config
+from stills import STILL_DEFAULTS, STILL_SOURCES
 
 log = logging.getLogger("camwall")
 
@@ -188,6 +191,7 @@ def _cameras(v: _V, cams) -> list[dict]:
         fps = v.num(c, "fps", f"{p}.fps", None, lo=0, lo_open=True, hi=240)
         od = v.boolean(c, "on_demand", f"{p}.on_demand", False)
         idle = v.num(c, "idle_stop_seconds", f"{p}.idle_stop_seconds", 20.0, lo=0, hi=86400)
+        still = _camera_still(v, c, p)
         name = c.get("name")
         if name is not None and not isinstance(name, str):
             v.err(f"{p}.name", "must be text")
@@ -195,7 +199,41 @@ def _cameras(v: _V, cams) -> list[dict]:
         if len(v.errors) > n_err:
             continue
         out.append({"id": cid, "name": (name or "").strip() or cid, "url": url.strip(), "codec": codec,
-                    "max_bitrate": mb, "fps": fps, "on_demand": od, "idle_stop_seconds": idle})
+                    "max_bitrate": mb, "fps": fps, "on_demand": od, "idle_stop_seconds": idle, **still})
+    return out
+
+
+def _camera_still(v: _V, c: dict, p: str) -> dict:
+    """still_source / still_seconds / snapshot_url (same rules as web/settings.py)."""
+    src = c.get("still_source")
+    src = "auto" if _unset(src) else src
+    if src not in STILL_SOURCES:
+        v.err(f"{p}.still_source", "must be auto, live, http or off")
+        src = "auto"
+    secs = v.num(c, "still_seconds", f"{p}.still_seconds", None, integer=True, lo=0, hi=86400)
+    if secs is not None and 0 < secs < 10:
+        v.err(f"{p}.still_seconds", "use 0 (off) or at least 10 seconds")
+        secs = None
+    url = c.get("snapshot_url")
+    url = "" if _unset(url) else url
+    if not isinstance(url, str) or len(url) > 1000 or not (
+            url == "" or url.strip().lower() == "reolink" or url.strip().lower().startswith(("http://", "https://"))):
+        v.err(f"{p}.snapshot_url", 'must be an http:// or https:// address, "reolink" or empty')
+        url = ""
+    return {"still_source": src, "still_seconds": secs, "snapshot_url": url.strip()}
+
+
+def _stills(v: _V, t: dict) -> dict:
+    out = dict(STILL_DEFAULTS)
+    out.pop("ring_passive_seconds", None)          # that one lives in [ring] passive_snapshot_seconds
+    for k, lo in (("live_sample_seconds", 2), ("http_seconds", 10)):
+        val = v.num(t, k, f"stills.{k}", out[k], integer=True, lo=0, hi=86400)
+        if 0 < val < lo:
+            v.err(f"stills.{k}", f"use 0 (off) or at least {lo} seconds")
+            val = out[k]
+        out[k] = val
+    for k in sorted(set(t) - set(out)):
+        v.err(f"stills.{k}", "unknown setting")
     return out
 
 
@@ -217,7 +255,7 @@ def _ring(v: _V, r: dict) -> dict:
     _host_only(v, r)
     # The admin UI accepts any interval; too-short ones would hammer Ring's
     # servers (or drain batteries): raise them instead of rejecting the file.
-    for k, least in (("snapshot_seconds", 30), ("battery_snapshot_seconds", 600)):
+    for k, least in (("snapshot_seconds", 30), ("battery_snapshot_seconds", 600), ("passive_snapshot_seconds", 60)):
         val = r.get(k)
         if isinstance(val, (int, float)) and not isinstance(val, bool) and 0 < val < least:
             r[k] = least
@@ -287,13 +325,14 @@ def normalize(s) -> tuple[dict | None, list[dict]]:
     m = _mqtt(v, v.table(s, "mqtt"))
     ring = _ring(v, v.table(s, "ring"))
     enc = _encoder(v, v.table(s, "encoder"))
+    st = _stills(v, v.table(s, "stills"))
     conn = None
     inactive = None
     if m["enabled"] and m["host"]:
         conn = {k: m[k] for k in ("host", "port", "username", "password")}
     if ring["mqtt"] and conn is None:
         inactive = ("Home Assistant MQTT is turned off" if not m["enabled"] else "no MQTT broker host set")
-    parts = {"cameras": cams, "mqtt": conn, "mqtt_settings": m, "ring": ring, "encoder": enc,
+    parts = {"cameras": cams, "mqtt": conn, "mqtt_settings": m, "ring": ring, "encoder": enc, "stills": st,
              "ring_mqtt_inactive": inactive}
     return parts, v.errors
 

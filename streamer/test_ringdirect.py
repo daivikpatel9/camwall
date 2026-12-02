@@ -44,6 +44,9 @@ class World:
         self.closed = []
         self.candidates = []
         self.offers = []
+        self.queries = []           # (method, url) of raw Ring API calls
+        self.cloud_ts = {}          # doorbot id -> ms timestamp of Ring's stored still
+        self.request_404 = False
 
 
 def make_lib(world):
@@ -94,6 +97,17 @@ def make_lib(world):
         def devices(self):
             return types.SimpleNamespace(video_devices=list(world.devices))
 
+        async def async_query(self, url, method="GET", extra_params=None, data=None, json=None, timeout=None):
+            world.queries.append((method, url))
+            if url.endswith("/update_all"):
+                if world.request_404:
+                    raise RuntimeError("HTTP error with status code 404 during query of url")
+                return types.SimpleNamespace(json=lambda: {}, content=b"")
+            if url.endswith("/timestamps"):
+                ts = [{"doorbot_id": i, "timestamp": world.cloud_ts.get(i, 0)} for i in json["doorbot_ids"]]
+                return types.SimpleNamespace(json=lambda: {"timestamps": ts}, content=b"")
+            return types.SimpleNamespace(json=lambda: {}, content=fake_jpeg(320, 180))
+
     lib.Auth, lib.Ring = Auth, Ring
     lib.AuthenticationError, lib.Requires2FAError = AuthenticationError, Requires2FAError
     return lib
@@ -103,6 +117,7 @@ class Dev:
     def __init__(self, world, name, device_id, battery=False):
         self.world, self.name, self.device_id, self._battery = world, name, device_id, battery
         self.battery_life = 80 if battery else None
+        self.id = int(device_id[-4:], 16)
         self.snapshots = 0
 
     def has_capability(self, c):
@@ -142,7 +157,7 @@ class DirectTests(unittest.TestCase):
         self.world = World()
         self.world.devices = [Dev(self.world, "Front Door", "AABBCCDDEEFF"),
                               Dev(self.world, "Garden", "112233445566", battery=True)]
-        self.entries, self.snaps = [], []
+        self.entries, self.snaps, self.ages = [], [], {}
         self.store = TokenStore(os.path.join(self.d, "ring_token.json"))
         self.rd = None
 
@@ -154,7 +169,8 @@ class DirectTests(unittest.TestCase):
 
     def make(self, **cfg):
         self.rd = RingDirect(dict(RING_DEFAULTS, **cfg), self.store, self.entries.append,
-                             lambda *a: self.snaps.append(a), snapshot_age=lambda cid: None,
+                             lambda *a, **k: self.snaps.append(a + (k.get("source"),)),
+                             snapshot_age=lambda cid: self.ages.get(cid),
                              cache_path=os.path.join(self.d, "ring_direct_cache.json"),
                              lib=make_lib(self.world))
         self.rd.start()
@@ -212,7 +228,7 @@ class DirectTests(unittest.TestCase):
         rd.thread.join(2)
         # Ring revoked the client: no crash, a clear error, cameras stay listed (as error)
         self.world.refresh_ok = False
-        rd2 = self.rd = RingDirect(dict(RING_DEFAULTS), self.store, self.entries.append, lambda *a: None,
+        rd2 = self.rd = RingDirect(dict(RING_DEFAULTS), self.store, self.entries.append, lambda *a, **k: None,
                                    cache_path=os.path.join(self.d, "ring_direct_cache.json"),
                                    lib=make_lib(self.world))
         rd2.start()
@@ -241,10 +257,11 @@ class DirectTests(unittest.TestCase):
         got = []
         sid = rd.webrtc_start("ring_aabbccddeeff", "v=0 offer", lambda k, d: got.append((k, d)))
         rd.webrtc_candidate(sid, "candidate:local", 0)
-        self.assertTrue(wait_for(lambda: len(got) >= 2 and self.world.candidates))
-        self.assertEqual(got[0], ("answer", "v=0 answer"))
-        self.assertEqual(got[1][0], "candidate")
-        self.assertEqual(got[1][1][1], 1)
+        self.assertTrue(wait_for(lambda: len(got) >= 3 and self.world.candidates))
+        self.assertEqual(got[0], ("sent", None))
+        self.assertEqual(got[1], ("answer", "v=0 answer"))
+        self.assertEqual(got[2][0], "candidate")
+        self.assertEqual(got[2][1][1], 1)
         self.assertEqual(self.world.offers[0][1:], (sid, "v=0 offer"))
         self.assertEqual(self.world.candidates[0], (sid, "candidate:local", 0))
         self.assertEqual(rd._live, {"ring_aabbccddeeff": 1})
@@ -254,8 +271,8 @@ class DirectTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             rd.webrtc_start("ring_unknown", "v=0", lambda k, d: None)
 
-    def test_snapshots_wired_interval_battery_once_skip_live(self):
-        rd = self.make(snapshot_seconds=60, battery_snapshot_seconds=0)
+    def test_snapshots_wired_interval_battery_never_woken_skip_live(self):
+        rd = self.make(snapshot_seconds=60, battery_snapshot_seconds=0, passive_snapshot_seconds=0)
         self.world.twofa = False
         rd.login("me@example.com", PASSWORD)
         front, garden = self.world.devices
@@ -264,13 +281,49 @@ class DirectTests(unittest.TestCase):
             asyncio.run_coroutine_threadsafe(rd._snapshots(now), rd.loop).result(5)
         for t in range(0, 300, 5):     # 5 minutes of 5 s ticks
             tick(10_000 + t)
-        self.assertEqual(garden.snapshots, 1)        # battery: once, no interval
+        self.assertEqual(garden.snapshots, 0)        # battery: never woken by default
         self.assertEqual(front.snapshots, 5)         # wired: every 60 s
+        puts = [q for q in self.world.queries if q[0] == "PUT"]
+        self.assertEqual(len(puts), 5)               # each one asked for a new picture
         rd._live["ring_aabbccddeeff"] = 1
         for t in range(300, 600, 5):
             tick(10_000 + t)
         self.assertEqual(front.snapshots, 5)         # not while a live view is open
         self.assertEqual(self.snaps[0][0], "ring_aabbccddeeff")
+        self.assertEqual(self.snaps[0][-1], "ring-request")
+
+    def test_battery_opt_in_interval_and_request_endpoint_missing(self):
+        rd = self.make(snapshot_seconds=0, battery_snapshot_seconds=600, passive_snapshot_seconds=0)
+        self.world.twofa = False
+        self.world.request_404 = True
+        rd.login("me@example.com", PASSWORD)
+        front, garden = self.world.devices
+        for t in range(0, 1300, 5):
+            asyncio.run_coroutine_threadsafe(rd._snapshots(10_000 + t), rd.loop).result(5)
+        self.assertEqual(front.snapshots, 0)
+        self.assertEqual(garden.snapshots, 3)        # t=0, 600, 1200
+        self.assertEqual(len([q for q in self.world.queries if q[0] == "PUT"]), 1)   # 404 remembered
+
+    def test_passive_stills_no_wake(self):
+        rd = self.make(snapshot_seconds=0, battery_snapshot_seconds=0, passive_snapshot_seconds=120)
+        self.world.twofa = False
+        rd.login("me@example.com", PASSWORD)
+        front, garden = self.world.devices
+        now_ms = int(time.time() * 1000)
+        self.world.cloud_ts = {garden.id: now_ms - 30_000, front.id: 0}
+
+        def tick(now):
+            asyncio.run_coroutine_threadsafe(rd._snapshots(now), rd.loop).result(5)
+        tick(10_000)
+        self.assertEqual([(a[0], a[-1]) for a in self.snaps], [("ring_112233445566", "ring")])
+        self.assertAlmostEqual(self.snaps[0][2], (now_ms - 30_000) / 1000, delta=1)   # Ring's capture time
+        self.assertEqual((front.snapshots, garden.snapshots), (0, 0))   # nobody was asked for a picture
+        self.ages["ring_112233445566"] = 30
+        tick(10_060)                                   # not due yet
+        tick(10_120)                                   # due, but Ring has nothing newer
+        self.assertEqual(len(self.snaps), 1)
+        self.assertEqual(len([q for q in self.world.queries if q[1].endswith("/timestamps")]), 2)
+        self.assertFalse([q for q in self.world.queries if q[0] == "PUT"])
 
 
 class TokenStoreTests(unittest.TestCase):

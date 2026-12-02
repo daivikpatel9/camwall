@@ -39,12 +39,23 @@ DEFAULTS = {
              "discovery_prefix": "homeassistant", "base_topic": "camwall"},
     "ring": {"mqtt": False, "mqtt_topic": "ring", "rtsp_host": "", "rtsp_port": None, "rtsp_user": "",
              "rtsp_password": "", "direct": False, "prefer": "mqtt", "idle_stop_seconds": 20,
-             "snapshot_seconds": 60, "battery_snapshot_seconds": 0, "exclude": []},
+             "snapshot_seconds": 60, "battery_snapshot_seconds": 0, "passive_snapshot_seconds": 120, "exclude": [],
+             "stun_server": "stun://stun.kinesisvideo.us-east-1.amazonaws.com:443", "fallback": True,
+             "fallback_after": 3, "wake_min_gap_seconds": 30, "battery_max_live_seconds_per_hour": 900,
+             "cameras": {}},
     "encoder": {"mode": "va", "element": "", "bits_per_pixel": 0.08, "min_height": 180, "min_fps": 5,
                 "min_bitrate": 60000, "start_bitrate": 1000000, "max_bitrate": 8000000,
                 "smooth_mitigation": True, "va_memory": True},
+    # stills (wall tiles are never blank): sample the live video every N s;
+    # fetch an RTSP camera's snapshot address every N s while it is not live
+    "stills": {"live_sample_seconds": 10, "http_seconds": 300},
 }
-CAMERA_DEFAULTS = {"codec": "auto", "max_bitrate": None, "fps": None, "on_demand": False, "idle_stop_seconds": None}
+RING_CAMERA_DEFAULTS = {"name": "", "always_on": False, "source": "auto", "snapshot_seconds": None,
+                        "wake_min_gap_seconds": None, "max_live_seconds_per_hour": None}
+CAMERA_DEFAULTS = {"codec": "auto", "max_bitrate": None, "fps": None, "on_demand": False, "idle_stop_seconds": None,
+                   "still_source": "auto", "still_seconds": None, "snapshot_url": ""}
+STILL_SOURCES = ("auto", "live", "http", "off")
+HTTP_URL = re.compile(r"^(https?)://(?:([^:@/]*)(?::([^@/]*))?@)?([^:/?#@]+|\[[^\]]+\])(?::(\d+))?([/?][^#]*)?$", re.I)
 SECRET_FIELDS = {"mqtt": ["password"], "ring": ["rtsp_password"]}
 LEGACY_TABLES = ("camera", "mqtt", "ring", "encoder")
 
@@ -54,9 +65,48 @@ URL_RE = re.compile(r"^(rtsps?)://(?:([^:@/]*)(?::([^@/]*))?@)?([^:/?#@]+|\[[^\]
 
 
 def split_url(url):
-    """(scheme, user, password, host, port, path) or None."""
+    """(scheme, user, password, host, port, path) or None. user and password
+    are returned as they appear in the URL (percent-encoded)."""
     m = URL_RE.match(url or "")
     return m.groups() if m else None
+
+
+_ENC_OK = re.compile(r"^(?:[A-Za-z0-9._~!$&'()*+,;=-]|%[0-9A-Fa-f]{2})*$")   # RFC 3986 userinfo part, no ":"
+_HOSTPART = re.compile(r"^([^:/?#@\s\[\]]+|\[[0-9A-Fa-f:.]+\])(?::\d{1,5})?(?:[/?].*)?$", re.S)
+
+
+def _enc_once(part):
+    """A user or password segment -> percent-encoded exactly once: kept when
+    it is already valid encoded text, else encoded (raw '@', '/', '#', '%',
+    space ... typed or pasted as they are)."""
+    if part is None or part == "" or part == MASK or _ENC_OK.match(part):
+        return part
+    return urllib.parse.quote(part, safe="")
+
+
+def normalize_url(url):
+    """rtsp://user:p@ss/w#rd@host:554/path (raw characters pasted from the
+    camera's settings) -> rtsp://user:p%40ss%2Fw%23rd@host:554/path. The user
+    info ends at the LAST '@' that is followed by a host; the user name at the
+    FIRST ':'. Already-encoded URLs are returned unchanged."""
+    if not isinstance(url, str):
+        return url
+    u = url.strip()
+    m = re.match(r"^(rtsps?)://", u, re.I)
+    sp = split_url(u)
+    if not m or sp and "@" not in (sp[5] or "") and _ENC_OK.match(sp[1] or "") and _ENC_OK.match(
+            (sp[2] or "").replace(MASK, "")):
+        return u
+    rest = u[m.end():]
+    for i in range(len(rest) - 1, -1, -1):
+        if rest[i] == "@" and _HOSTPART.match(rest[i + 1:]):
+            userinfo, hostpart = rest[:i], rest[i + 1:]
+            break
+    else:
+        return u
+    user, sep, pw = userinfo.partition(":")
+    auth = _enc_once(user) + (":" + _enc_once(pw) if sep else "")
+    return f"{m.group(1).lower()}://{auth}@{hostpart}"
 
 
 def mask_url(url):
@@ -80,6 +130,68 @@ def with_password(url, password):
 
 def stored_password(url):
     parts = split_url(url)
+    return parts[2] if parts and parts[2] else ""
+
+
+def normalize_snapshot_url(url):
+    """'' | 'reolink' | http(s)://user:pass@host/path with the password
+    percent-encoded exactly once (as camera URLs)."""
+    if url is None:
+        return ""
+    if not isinstance(url, str):
+        return url
+    u = url.strip()
+    if u.lower() == "reolink":
+        return "reolink"
+    m = re.match(r"^(https?)://", u, re.I)
+    if not m:
+        return u
+    rest = u[m.end():]
+    head = rest.split("?", 1)[0]          # '@' in the query (Reolink's password=...) is not user info
+    for i in range(len(head) - 1, -1, -1):
+        if head[i] == "@" and _HOSTPART.match(rest[i + 1:]):
+            user, sep, pw = rest[:i].partition(":")
+            auth = _enc_once(user) + (":" + _enc_once(pw) if sep else "")
+            return f"{m.group(1).lower()}://{auth}@{rest[i + 1:]}"
+    return f"{m.group(1).lower()}://{rest}"
+
+
+def valid_snapshot_url(url):
+    return url == "" or url == "reolink" or (isinstance(url, str) and len(url) <= 1000 and bool(HTTP_URL.match(url)))
+
+
+def _split_http(url):
+    m = HTTP_URL.match(url or "")
+    return m.groups() if m else None
+
+
+_QUERY_SECRET = re.compile(r"([?&](?:password|passwd|pwd|pass|token|key)=)([^&#]*)", re.I)
+
+
+def _query_secrets(url):
+    return {m.group(1).lower(): m.group(2) for m in _QUERY_SECRET.finditer(url or "")}
+
+
+def mask_snapshot_url(url):
+    url = _QUERY_SECRET.sub(lambda m: m.group(1) + (MASK if m.group(2) else ""), url or "")
+    parts = _split_http(url)
+    if not parts or not parts[2]:
+        return url
+    scheme, user, _pw, host, port, path = parts
+    return f"{scheme}://{user or ''}:{MASK}@{host}" + (f":{port}" if port else "") + (path or "")
+
+
+def snapshot_url_with_password(url, password):
+    parts = _split_http(url)
+    if not parts:
+        return url
+    scheme, user, _pw, host, port, path = parts
+    auth = (user or "") + (":" + password if password else "")
+    return f"{scheme}://" + (auth + "@" if auth else "") + host + (f":{port}" if port else "") + (path or "")
+
+
+def snapshot_password(url):
+    parts = _split_http(url)
     return parts[2] if parts and parts[2] else ""
 
 
@@ -178,7 +290,7 @@ def validate(s):
         seen.add(cid)
         cam["id"] = cid if isinstance(cid, str) else ""
         cam["name"] = _str(errs, p + ".name", c.get("name") or cid, 60) or cam["id"]
-        url = c.get("url")
+        url = normalize_url(c.get("url"))
         if not isinstance(url, str) or not split_url(url.strip()):
             errs.add(p + ".url", "must be an address like rtsp://user:password@host:554/path")
             url = url if isinstance(url, str) else ""
@@ -194,6 +306,17 @@ def validate(s):
         cam["fps"] = _int(errs, p + ".fps", c.get("fps"), 1, 60, True)
         cam["on_demand"] = _bool(errs, p + ".on_demand", c.get("on_demand", False))
         cam["idle_stop_seconds"] = _int(errs, p + ".idle_stop_seconds", c.get("idle_stop_seconds"), 0, 3600, True)
+        src = c.get("still_source") or "auto"
+        if src not in STILL_SOURCES:
+            errs.add(p + ".still_source", "must be auto, live, http or off")
+            src = "auto"
+        cam["still_source"] = src
+        cam["still_seconds"] = _int(errs, p + ".still_seconds", c.get("still_seconds"), 0, 86400, True)
+        if cam["still_seconds"] and cam["still_seconds"] < 10:
+            errs.add(p + ".still_seconds", "use 0 (off) or at least 10 seconds")
+        cam["snapshot_url"] = normalize_snapshot_url(c.get("snapshot_url"))
+        if not valid_snapshot_url(cam["snapshot_url"]):
+            errs.add(p + ".snapshot_url", 'must be an http:// or https:// address, "reolink" or empty')
         out["cameras"].append(cam)
 
     m, om = s.get("mqtt") or {}, out["mqtt"]
@@ -229,14 +352,70 @@ def validate(s):
     orr["snapshot_seconds"] = _int(errs, "ring.snapshot_seconds", r.get("snapshot_seconds", 60), 0, 86400)
     if orr["snapshot_seconds"] and orr["snapshot_seconds"] < 30:
         errs.add("ring.snapshot_seconds", "use 0 (off) or at least 30 seconds")
+    orr["passive_snapshot_seconds"] = _int(errs, "ring.passive_snapshot_seconds",
+                                           r.get("passive_snapshot_seconds", 120), 0, 86400)
+    if orr["passive_snapshot_seconds"] and orr["passive_snapshot_seconds"] < 60:
+        errs.add("ring.passive_snapshot_seconds", "use 0 (off) or at least 60 seconds")
     orr["battery_snapshot_seconds"] = _int(errs, "ring.battery_snapshot_seconds", r.get("battery_snapshot_seconds", 0), 0, 86400)
     if orr["battery_snapshot_seconds"] and orr["battery_snapshot_seconds"] < 600:
-        errs.add("ring.battery_snapshot_seconds", "use 0 (one picture only) or at least 600 seconds: each picture wakes the camera")
+        errs.add("ring.battery_snapshot_seconds", "use 0 (never wake the camera for a picture) or at least 600 "
+                                                  "seconds: each picture wakes the camera and uses its battery")
     ex = r.get("exclude", [])
     if not isinstance(ex, list) or not all(isinstance(x, str) and len(x) <= 100 for x in ex):
         errs.add("ring.exclude", "must be a list of camera ids or names")
         ex = []
     orr["exclude"] = ex
+    stun = _str(errs, "ring.stun_server", r.get("stun_server", DEFAULTS["ring"]["stun_server"]), 200).strip()
+    if stun and not re.match(r"^stun://[A-Za-z0-9.\-\[\]:]+:\d{1,5}$", stun):
+        errs.add("ring.stun_server", "use stun://host:port (empty = the default, Ring's own STUN server)")
+    orr["stun_server"] = stun
+    orr["fallback"] = _bool(errs, "ring.fallback", r.get("fallback", True))
+    for k, lo, hi in (("fallback_after", 1, 20), ("wake_min_gap_seconds", 0, 3600),
+                      ("battery_max_live_seconds_per_hour", 0, 3600)):
+        orr[k] = _int(errs, "ring." + k, r.get(k, DEFAULTS["ring"][k]), lo, hi)
+    cams_in = r.get("cameras") or {}
+    orr["cameras"] = {}
+    if not isinstance(cams_in, dict) or len(cams_in) > 64:
+        errs.add("ring.cameras", "must be an object of camera id -> options (at most 64)")
+        cams_in = {}
+    for cid, c in cams_in.items():
+        p = f"ring.cameras.{cid}"
+        if not isinstance(cid, str) or not CAMERA_ID.match(cid):
+            errs.add("ring.cameras", "camera ids use 1-40 letters, digits, - or _")
+            continue
+        if not isinstance(c, dict):
+            errs.add(p, "must be an object")
+            continue
+        unknown = sorted(set(c) - set(RING_CAMERA_DEFAULTS))
+        if unknown:
+            errs.add(p, "unknown option(s): " + ", ".join(unknown))
+        oc = dict(RING_CAMERA_DEFAULTS)
+        oc["name"] = _str(errs, p + ".name", c.get("name"), 60)
+        oc["always_on"] = _bool(errs, p + ".always_on", c.get("always_on", False))
+        src = c.get("source") or "auto"
+        if src not in ("auto", "direct", "mqtt"):
+            errs.add(p + ".source", "must be auto, direct or mqtt")
+            src = "auto"
+        oc["source"] = src
+        oc["snapshot_seconds"] = _int(errs, p + ".snapshot_seconds", c.get("snapshot_seconds"), 0, 86400, True)
+        if oc["snapshot_seconds"] and oc["snapshot_seconds"] < 30:
+            errs.add(p + ".snapshot_seconds", "use 0 (off) or at least 30 seconds")
+        oc["wake_min_gap_seconds"] = _int(errs, p + ".wake_min_gap_seconds", c.get("wake_min_gap_seconds"), 0, 3600, True)
+        oc["max_live_seconds_per_hour"] = _int(errs, p + ".max_live_seconds_per_hour",
+                                               c.get("max_live_seconds_per_hour"), 0, 3600, True)
+        orr["cameras"][cid] = oc
+
+    st, ost = s.get("stills") or {}, out["stills"]
+    if not isinstance(st, dict):
+        errs.add("stills", "must be an object")
+        st = {}
+    for k, lo in (("live_sample_seconds", 2), ("http_seconds", 10)):
+        v = _int(errs, "stills." + k, st.get(k, DEFAULTS["stills"][k]), 0, 86400)
+        if v and v < lo:
+            errs.add("stills." + k, f"use 0 (off) or at least {lo} seconds")
+        ost[k] = DEFAULTS["stills"][k] if v is None else v
+    for k in sorted(set(st) - set(ost)):
+        errs.add("stills." + k, "unknown setting")
 
     e, oe = s.get("encoder") or {}, out["encoder"]
     mode = e.get("mode", "va")
@@ -266,6 +445,8 @@ def redact(s):
     for c in r.get("cameras", []):
         c["has_password"] = bool(stored_password(c.get("url", "")))
         c["url"] = mask_url(c.get("url", ""))
+        if c.get("snapshot_url"):
+            c["snapshot_url"] = mask_snapshot_url(c["snapshot_url"])
     for section, fields in SECRET_FIELDS.items():
         for f in fields:
             r[section]["has_" + f] = bool(r[section].get(f))
@@ -283,6 +464,16 @@ def merge_secrets(new, old):
         if parts and parts[2] == MASK:
             prev = olds.get(c.get("id"))
             c["url"] = with_password(c["url"].strip(), stored_password(prev["url"]) if prev else "")
+    for c in new.get("cameras", []) or []:
+        if isinstance(c, dict) and isinstance(c.get("snapshot_url"), str):
+            prev = (olds.get(c.get("id")) or {}).get("snapshot_url") or ""
+            sp = _split_http(c["snapshot_url"].strip())
+            if sp and sp[2] == MASK:
+                c["snapshot_url"] = snapshot_url_with_password(c["snapshot_url"].strip(), snapshot_password(prev))
+            old_q = _query_secrets(prev)
+            c["snapshot_url"] = _QUERY_SECRET.sub(
+                lambda m: m.group(1) + (old_q.get(m.group(1).lower(), "") if m.group(2) == MASK else m.group(2)),
+                c["snapshot_url"])
     for section, fields in SECRET_FIELDS.items():
         sec = new.get(section)
         if isinstance(sec, dict):
@@ -346,13 +537,13 @@ class Store:
             new = copy.deepcopy(self.data)
             patch = copy.deepcopy(patch)
             merge_secrets(patch, self.data)
-            for k in ("cameras", "mqtt", "ring", "encoder"):
+            for k in ("cameras", "mqtt", "ring", "encoder", "stills"):
                 if k not in patch:
                     continue
                 if k == "cameras":
                     new[k] = patch[k]
                 elif isinstance(patch[k], dict):
-                    new[k] = dict(new[k], **patch[k])
+                    new[k] = dict(new.get(k) or {}, **patch[k])
                 else:
                     new[k] = patch[k]
             data, errs = validate(new)

@@ -29,7 +29,7 @@ function soundRow(s) {
   const vol = el("input", { type: "range", min: 0, max: 1, step: 0.05, value: s.volume == null ? 1 : s.volume,
     title: "Default volume", style: "width:120px" });
   const save = async (body) => {
-    try { await api("sounds/" + s.id, { method: "PUT", body: JSON.stringify(body) }); } catch (e) { alert(e.message); }
+    try { await api("sounds/" + s.id, { method: "PUT", body: JSON.stringify(body) }); } catch (e) { toastError(e); }
     busy = false;
     refresh();
   };
@@ -43,11 +43,11 @@ function soundRow(s) {
     a.pause();
     a.src = s.url;
     a.volume = +vol.value;
-    a.play().catch((e) => alert("Cannot play: " + e.message));
+    a.play().catch((e) => toast("Cannot play in this browser: " + e.message, "bad"));
   };
   const del = el("button", { class: "ghost danger" }, "Delete");
   del.onclick = async () => {
-    if (!confirm(`Delete sound "${s.name}"? Popups and Home Assistant automations using it will play nothing.`)) return;
+    if (!await askUser(`Delete sound "${s.name}"? Popups and Home Assistant automations using it will play nothing.`, { danger: true, ok: "Delete" })) return;
     await api("sounds/" + s.id, { method: "DELETE" });
     refresh();
   };
@@ -61,7 +61,7 @@ function playerRow(p) {
   const play = el("button", { disabled: !p.online || !sounds.length }, "Play");
   play.onclick = async () => {
     try { await api(`audio/players/${p.id}/play`, { method: "POST", body: JSON.stringify({ sound: sel.value }) }); }
-    catch (e) { alert(e.message); }
+    catch (e) { toastError(e); }
     setTimeout(refresh, 800);
   };
   const stop = el("button", { class: "ghost", disabled: !p.online }, "Stop");
@@ -86,13 +86,16 @@ document.getElementById("file").onchange = async (e) => {
   err.textContent = "";
   if (!f) return;
   if (f.size > 10 * 1024 * 1024) { err.textContent = "That file is larger than 10 MB."; return; }
-  const name = (prompt("Name for this sound:", f.name.replace(/\.[^.]+$/, "").replace(/[_-]+/g, " ")) || "").trim();
+  const name = (await askText("Name for this sound:", f.name.replace(/\.[^.]+$/, "").replace(/[_-]+/g, " ")) || "").trim();
   if (!name) return;
   const res = await fetch("/api/sounds?name=" + encodeURIComponent(name), { method: "POST", body: f,
     headers: { "Content-Type": f.type || "application/octet-stream" } });
-  if (!res.ok) err.textContent = "Upload failed: " + ((await res.json().catch(() => ({}))).error || res.status);
+  if (!res.ok) {
+    const j = await res.json().catch(() => ({}));
+    err.textContent = "Upload failed: " + errText(j, `HTTP ${res.status}.`);
+  } else toast(`Added “${name}”.`, "ok");
   refresh();
 };
 
 refresh();
-setInterval(refresh, 4000);
+every(4000, refresh);

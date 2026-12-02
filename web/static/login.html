@@ -5,6 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Camwall sign in</title>
 <link rel="stylesheet" href="/static/style.css">
+<style>@view-transition { navigation: auto; }</style>
 </head>
 <body class="admin login-page">
 <main class="login-box">
@@ -45,18 +46,35 @@
   }, function () {});
   document.getElementById("form").onsubmit = function (e) {
     e.preventDefault();
-    var btn = document.getElementById("go"), err = document.getElementById("err");
+    var btn = document.getElementById("go"), err = document.getElementById("err"), pw = document.getElementById("p");
     btn.disabled = true;
     err.textContent = "";
+    err.className = "hint";
+    var slow = setTimeout(function () { btn.textContent = "Signing in…"; }, 250);
+    function fail(text) {
+      clearTimeout(slow);
+      btn.textContent = "Sign in";
+      btn.disabled = false;
+      err.className = "error";
+      err.textContent = text;
+      pw.setAttribute("aria-invalid", "");
+      btn.classList.remove("flash-bad"); void btn.offsetWidth; btn.classList.add("flash-bad");
+      pw.focus();
+    }
     fetch("/api/login", {
       method: "POST", headers: { "Content-Type": "application/json" }, cache: "no-store",
-      body: JSON.stringify({ username: document.getElementById("u").value, password: document.getElementById("p").value }),
+      body: JSON.stringify({ username: document.getElementById("u").value, password: pw.value }),
     }).then(function (r) {
-      document.getElementById("p").value = "";
-      if (r.ok) { location.replace(next); return; }
-      return r.json().then(function (j) { err.textContent = j.error || "Sign-in failed"; });
-    }, function () { err.textContent = "Camwall is not reachable"; }).then(function () { btn.disabled = false; });
+      pw.value = "";
+      if (r.ok) { clearTimeout(slow); btn.textContent = "Signed in ✓"; location.replace(next); return; }
+      return r.json().catch(function () { return {}; }).then(function (j) {
+        if (r.status === 401) fail("Wrong username or password.");
+        else if (r.status === 429) fail((j.message || j.error || "Too many attempts.") + " Wait a moment and try again.");
+        else fail((j.message || j.error || "Sign-in failed (HTTP " + r.status + ").") + (j.hint ? " " + j.hint : ""));
+      });
+    }, function () { fail("Camwall is not reachable. Check the network; it may be restarting."); });
   };
+  document.getElementById("p").oninput = function () { this.removeAttribute("aria-invalid"); };
   document.getElementById("u").focus();
 })();
 </script>

@@ -39,11 +39,49 @@ import time
 import uuid
 
 from catalog import Entry, read_json, ring_camera_id, write_json_atomic
+from diag import fix_answer_directions, redact_text
+import stills
 
 log = logging.getLogger("camwall")
 
 USER_AGENT = "camwall/1.0"
 PENDING_2FA_SECONDS = 600
+DEVICE_INFO_TTL = 300          # device details (health, history) are refreshed at most this often
+DEVICE_INFO_MIN = 30           # ... and never more often than this, even on request
+SIREN_SECONDS = 30
+# Ring's cloud keeps the newest still of every camera (the camera's own
+# "Snapshot Capture" pictures and its motion/ding pictures). Reading it does
+# not wake a camera: python-ring-doorbell 0.9.14 doorbot.async_get_snapshot
+# reads exactly these two endpoints (const.SNAPSHOT_TIMESTAMP_ENDPOINT,
+# const.SNAPSHOT_ENDPOINT) and only waits for a newer timestamp.
+SNAP_TIMESTAMPS = "/clients_api/snapshots/timestamps"
+SNAP_IMAGE = "/clients_api/snapshots/image/{0}"
+# Asking a camera for a NEW picture (ring-client-api's requestSnapshot, older
+# versions): PUT snapshots/update_all {doorbot_ids, refresh: true}. This is
+# what wakes a battery camera; only used when the admin set an interval.
+SNAP_REQUEST = "/clients_api/snapshots/update_all"
+
+
+def describe_error(e) -> str:
+    """Exception -> short text with the underlying cause (RingError wraps
+    aiohttp/websocket errors as its second argument), credentials redacted."""
+    parts = [f"{type(e).__name__}: {e.args[0] if e.args else e}"]
+    cause = e.__cause__ or (e.args[1] if len(getattr(e, "args", ())) > 1 and isinstance(e.args[1], BaseException)
+                            else None)
+    depth = 0
+    while cause is not None and depth < 3:
+        parts.append(f"{type(cause).__name__}: {cause}")
+        cause, depth = cause.__cause__, depth + 1
+    if isinstance(e, (asyncio.TimeoutError, TimeoutError)):
+        parts = ["timed out waiting for Ring"]
+    return redact_text("; ".join(p for p in parts if p))[:400]
+
+
+def _dt(v):
+    try:
+        return v.timestamp()
+    except Exception:
+        return v if isinstance(v, (int, float)) else None
 
 
 class TokenStore:
@@ -147,8 +185,11 @@ class RingDirect:
         self._pending = None                         # (email, password, expires)
         self._live: dict[str, int] = {}              # cam id -> open live sessions
         self._queues: dict[str, asyncio.Queue] = {}  # session id -> candidate queue
-        self._snap_next: dict[str, float] = {}
-        self._snap_backoff: dict[str, Backoff] = {}
+        self._still_sched = stills.StillSchedule()
+        self._passive_next = 0.0
+        self._passive_backoff = Backoff(60, 3600)
+        self._request_ok = True                      # False once Ring says update_all does not exist
+        self._info: dict[str, dict] = {}             # cam id -> cached device details
         self._retry_at = 0.0
         self._next_refresh = 0.0
         self._backoff = Backoff(10, 600)
@@ -216,7 +257,8 @@ class RingDirect:
         """Settings reload: snapshot intervals, idle stop etc. apply at once."""
         if ring_cfg != self.cfg:
             self.cfg = ring_cfg
-            self._snap_next.clear()
+            self._still_sched.forget()
+            self._passive_next = 0.0
             self._publish()
 
     def status(self) -> dict:
@@ -250,8 +292,14 @@ class RingDirect:
 
     def webrtc_start(self, cam_id: str, offer_sdp: str, cb) -> str:
         """Ask Ring for a live view. cb(kind, data) is called from the Ring
-        thread with kind "answer" (sdp str), "candidate" ((cand, mline)),
-        "closed" (reason str) or "error" (message str). Returns a session id."""
+        thread with kind "sent" (None: ticket fetched, offer sent on Ring's
+        signalling websocket), "answer" (sdp str), "candidate" ((cand, mline)),
+        "closed" (reason str) or "error" (message str). Returns a session id.
+
+        The library (webrtcstream.RingWebRtcStream) does the rest of Ring's
+        protocol itself: "activate_session" after the answer, a "ping" every
+        5 s (keep_alive_timeout=None: for as long as the session is open) and
+        "camera_options" on the camera_connected notification."""
         why = self.is_ready(cam_id)
         if why:
             raise RuntimeError(why)
@@ -262,9 +310,11 @@ class RingDirect:
         def on_message(m):
             try:
                 if getattr(m, "error_code", None) is not None or getattr(m, "error_message", None):
-                    cb("closed", f"{m.error_code}: {m.error_message}")
+                    cb("closed", f"Ring closed the session: {m.error_message or 'no reason'} "
+                                 f"(code {m.error_code})")
                 elif getattr(m, "answer", None):
-                    cb("answer", m.answer)
+                    # the library fixes only the first m-line's direction
+                    cb("answer", fix_answer_directions(offer_sdp, m.answer))
                 elif getattr(m, "candidate", None):
                     cb("candidate", (m.candidate, int(m.sdp_m_line_index or 0)))
             except Exception:
@@ -272,11 +322,13 @@ class RingDirect:
 
         async def run():
             try:
-                await dev.generate_async_webrtc_stream(offer_sdp, sid, on_message, keep_alive_timeout=None)
+                await asyncio.wait_for(
+                    dev.generate_async_webrtc_stream(offer_sdp, sid, on_message, keep_alive_timeout=None), 30)
             except Exception as e:
-                cb("error", f"live view request failed: {type(e).__name__}: {e}")
+                cb("error", "live view request failed: " + describe_error(e))
                 self._queues.pop(sid, None)
                 return
+            cb("sent", None)
             while True:          # our ICE candidates, strictly after the offer
                 item = await q.get()
                 if item is None:
@@ -322,6 +374,212 @@ class RingDirect:
                     self.log(logging.DEBUG, "closing live view: %s", e)
         if self.loop and self.loop.is_running():
             self.loop.call_soon_threadsafe(lambda: self.loop.create_task(close()))
+
+    # ------------------------------------------------------------ device details / controls
+    def device_brief(self, cam_id: str) -> dict:
+        """Cached, no network: {battery_level, wifi_rssi, model}."""
+        i = self._info.get(cam_id, {}).get("info") or {}
+        dev = self._devices.get(cam_id)
+        bl = i.get("battery_level")
+        if bl is None and dev is not None:
+            try:
+                bl = dev.battery_life
+            except Exception:
+                bl = None
+        model = i.get("model")
+        if model is None and dev is not None:
+            try:
+                model = dev.model
+            except Exception:
+                model = None
+        return {"battery_level": bl, "wifi_rssi": i.get("wifi_rssi"), "model": model}
+
+    def device_info(self, cam_id: str, refresh: bool = False) -> dict:
+        why = self.is_ready(cam_id)
+        if why:
+            cached = self._info.get(cam_id)
+            return dict(cached, stale=True, error=why) if cached else {"error": why}
+        c = self._info.get(cam_id)
+        age = self.clock() - c["mono"] if c else None
+        if c is None or age > DEVICE_INFO_TTL or (refresh and age > DEVICE_INFO_MIN):
+            res = self._call(self._fetch_info(cam_id), 40)
+            if isinstance(res, dict) and res.get("error") and c is None:
+                return res
+        c = self._info.get(cam_id)
+        return {k: c[k] for k in ("info", "controls", "updated_at")} if c else {"error": "no details yet"}
+
+    async def _fetch_info(self, cam_id):
+        dev = self._devices.get(cam_id)
+        if dev is None:
+            return {"error": "camera not found"}
+
+        def g(name, default=None):
+            try:
+                v = getattr(dev, name)
+                return v() if callable(v) else v
+            except Exception:
+                return default
+
+        def cap(name):
+            try:
+                return bool(dev.has_capability(name))
+            except Exception:
+                return False
+        try:
+            await asyncio.wait_for(dev.async_update_health_data(), 20)
+        except self.lib.AuthenticationError:
+            await self._close_auth()
+            self._auth_failed()
+            return {"error": self.error}
+        except Exception as e:
+            self.log(logging.DEBUG, "health data of %s: %s", cam_id, describe_error(e))
+        last = {}
+        try:
+            hist = await asyncio.wait_for(dev.async_history(limit=10), 20)
+            for ev in hist or []:
+                k = ev.get("kind")
+                if k in ("motion", "ding") and k not in last:
+                    last[k] = _dt(ev.get("created_at"))
+        except Exception as e:
+            self.log(logging.DEBUG, "history of %s: %s", cam_id, describe_error(e))
+        attrs = g("_attrs", {}) or {}
+        battery = _is_battery(dev)
+        bl2 = attrs.get("battery_life_2") if isinstance(attrs, dict) else None
+        has_light, has_siren = cap("light"), cap("siren")
+        has_motion = cap("motion_detection") or hasattr(dev, "async_set_motion_detection")
+        info = {"model": g("model"), "kind": g("kind"), "firmware": g("firmware"),
+                "battery_level": g("battery_life"),
+                "battery_level2": int(bl2) if isinstance(bl2, (int, str)) and str(bl2).isdigit() else None,
+                "power": "battery" if battery else ("wired" if battery is False else None),
+                "charging": None,
+                "wifi_name": g("wifi_name"), "wifi_rssi": g("wifi_signal_strength"),
+                "wifi_health": g("wifi_signal_category"), "connection": g("connection_status"),
+                "last_motion_at": last.get("motion"), "last_ding_at": last.get("ding"),
+                "subscribed": g("has_subscription"), "motion_detection": g("motion_detection"),
+                "has_light": has_light, "has_siren": has_siren, "volume": g("volume"),
+                "location": g("location_id")}
+        if isinstance(attrs, dict):
+            ext = attrs.get("external_connection")
+            if isinstance(ext, bool) and battery:
+                info["charging"] = ext
+                info["power"] = "battery + external power" if ext else "battery"
+        controls = {"light": g("light") if has_light else None,
+                    "siren": (bool(g("siren", 0)) if has_siren else None),
+                    "motion_detection": g("motion_detection") if has_motion else None}
+        self._info[cam_id] = {"info": info, "controls": controls, "updated_at": time.time(), "mono": self.clock()}
+        return {"ok": True}
+
+    def control(self, cam_id: str, what: str, on: bool) -> dict:
+        why = self.is_ready(cam_id)
+        if why:
+            return {"error": why}
+        if what not in ("light", "siren", "motion_detection") or not isinstance(on, bool):
+            return {"error": "unknown control"}
+        return self._call(self._control(cam_id, what, on), 30)
+
+    async def _control(self, cam_id, what, on):
+        dev = self._devices.get(cam_id)
+        try:
+            if what == "light":
+                if not dev.has_capability("light"):
+                    return {"error": "this camera has no light"}
+                await dev.async_set_light(on)
+            elif what == "siren":
+                if not dev.has_capability("siren"):
+                    return {"error": "this camera has no siren"}
+                await dev.async_set_siren(SIREN_SECONDS if on else 0)
+            else:
+                await dev.async_set_motion_detection(on)
+        except self.lib.AuthenticationError:
+            await self._close_auth()
+            self._auth_failed()
+            return {"error": self.error}
+        except Exception as e:
+            return {"error": "Ring did not accept it: " + describe_error(e)}
+        self.log(logging.INFO, "%s: %s turned %s from the admin panel", cam_id, what, "on" if on else "off")
+        c = self._info.get(cam_id)
+        if c:
+            c["controls"][what] = on
+            if what == "motion_detection":
+                c["info"]["motion_detection"] = on
+        return {"ok": True}
+
+    def snapshot_now(self, cam_id: str) -> dict:
+        why = self.is_ready(cam_id)
+        if why:
+            return {"error": why}
+        with self._lock:
+            if self._live.get(cam_id) and self._known.get(cam_id, {}).get("battery"):
+                return {"error": "a battery camera cannot take a snapshot while it is streaming"}
+        return self._call(self._snap_once(cam_id), 60)
+
+    async def _request_snapshot(self, dev):
+        """A NEW picture: ask the camera (wakes battery cameras), then wait
+        for it like python-ring-doorbell's async_get_snapshot does."""
+        if self._request_ok and self._ring is not None and hasattr(self._ring, "async_query"):
+            try:
+                await asyncio.wait_for(self._ring.async_query(
+                    SNAP_REQUEST, method="PUT", json={"doorbot_ids": [getattr(dev, "id", None)], "refresh": True}), 15)
+            except self.lib.AuthenticationError:
+                raise
+            except Exception as e:
+                if "404" in str(e) or "405" in str(e):
+                    self._request_ok = False
+                    self.log(logging.INFO, "Ring has no snapshot request endpoint; using its newest stored stills")
+                else:
+                    self.log(logging.DEBUG, "snapshot request: %s", describe_error(e))
+        return await dev.async_get_snapshot(retries=8, delay=1)
+
+    async def _passive(self, now_wall) -> int:
+        """Newest stills Ring already has, for all cameras in one call; only
+        downloads pictures newer than ours. -> number of new stills."""
+        q = getattr(self._ring, "async_query", None)
+        if q is None:
+            return 0
+        ids = {}
+        with self._lock:
+            live_battery = {c for c, n in self._live.items() if n and self._known.get(c, {}).get("battery")}
+        for cid, dev in self._devices.items():
+            did = getattr(dev, "id", None)
+            if did is not None and cid not in live_battery:
+                ids[did] = cid
+        if not ids:
+            return 0
+        resp = await q(SNAP_TIMESTAMPS, method="POST", json={"doorbot_ids": list(ids)})
+        got = 0
+        for t in (resp.json() or {}).get("timestamps") or []:
+            if not isinstance(t, dict):
+                continue
+            cid = ids.get(t.get("doorbot_id"))
+            ts = t.get("timestamp")
+            if cid is None or isinstance(ts, bool) or not isinstance(ts, (int, float)) or ts <= 0:
+                continue
+            ts = ts / 1000.0
+            age = self.snapshot_age(cid)
+            have = (now_wall - age) if age is not None else 0.0
+            if ts <= have + 1:
+                continue
+            img = await q(SNAP_IMAGE.format(t.get("doorbot_id")))
+            data = getattr(img, "content", None)
+            if data and data[:2] == b"\xff\xd8":
+                self.on_snapshot(cid, data, min(ts, now_wall), source="ring")
+                got += 1
+        return got
+
+    async def _snap_once(self, cam_id):
+        dev = self._devices.get(cam_id)
+        try:
+            data = await asyncio.wait_for(self._request_snapshot(dev), 45)
+        except self.lib.AuthenticationError:
+            await self._close_auth()
+            self._auth_failed()
+            return {"error": self.error}
+        except Exception as e:
+            return {"error": "snapshot failed: " + describe_error(e)}
+        if not data:
+            return {"error": "Ring did not deliver a new snapshot (camera asleep or busy; try Wake first)"}
+        self.on_snapshot(cam_id, data, time.time(), source="ring-request")
+        return {"ok": True}
 
     # ------------------------------------------------------------ sign-in
     async def _login(self, email, password, code):
@@ -519,37 +777,46 @@ class RingDirect:
         await self._snapshots(now)
 
     async def _snapshots(self, now):
-        wired = float(self.cfg.get("snapshot_seconds", 60))
-        battery = float(self.cfg.get("battery_snapshot_seconds", 0))
+        """Stills without hurting cameras (rules: stills.ring_intervals):
+        1. every passive_snapshot_seconds, the stills Ring already holds (one
+           call for all cameras, no wake-up);
+        2. at most one NEW-picture request per tick, for cameras whose
+           request interval is due (mains: snapshot_seconds; battery: only
+           when battery_snapshot_seconds > 0), never during a live view;
+           errors back off from 60 s to 1 h."""
+        passive = float(self.cfg.get("passive_snapshot_seconds", 120) or 0)
+        if passive > 0 and now >= self._passive_next and self._devices:
+            self._passive_next = now + passive
+            try:
+                await asyncio.wait_for(self._passive(time.time()), 30)
+                self._passive_backoff.reset()
+            except self.lib.AuthenticationError:
+                await self._close_auth()
+                self._auth_failed()
+                return
+            except Exception as e:
+                self._passive_next = now + max(passive, self._passive_backoff.next())
+                self.log(logging.DEBUG, "reading Ring's stored stills failed: %s", describe_error(e))
         for cid, dev in list(self._devices.items()):
             with self._lock:
                 if self._live.get(cid):
-                    continue       # battery cameras cannot snapshot while streaming
+                    continue       # live frames are sampled instead; battery cameras cannot snapshot now
                 info = self._known.get(cid, {})
-            interval = battery if info.get("battery") else wired
-            if now < self._snap_next.get(cid, 0):
+            interval = stills.ring_intervals(self.cfg, cid, bool(info.get("battery")))["request"]
+            if not self._still_sched.due(cid, now, interval, self.snapshot_age(cid)):
                 continue
-            age = self.snapshot_age(cid)
-            if interval <= 0:
-                if age is not None or cid in self._snap_next:
-                    continue       # only one still per run, and only if we have none
-            elif age is not None and age < interval:
-                self._snap_next[cid] = now + (interval - age)
-                continue
-            self._snap_next[cid] = now + (interval if interval > 0 else 10 ** 9)
             try:
-                data = await asyncio.wait_for(dev.async_get_snapshot(), 45)
+                data = await asyncio.wait_for(self._request_snapshot(dev), 45)
             except self.lib.AuthenticationError:
                 await self._close_auth()
                 self._auth_failed()
                 return
             except Exception as e:
                 data = None
-                self.log(logging.DEBUG, "snapshot of %s failed: %s", cid, e)
+                self.log(logging.DEBUG, "snapshot of %s failed: %s", cid, describe_error(e))
             if data:
-                self._snap_backoff.pop(cid, None)
-                self.on_snapshot(cid, data, time.time())
+                self._still_sched.ok(cid, now, interval)
+                self.on_snapshot(cid, data, time.time(), source="ring-request")
             else:
-                b = self._snap_backoff.setdefault(cid, Backoff(60, 3600))
-                self._snap_next[cid] = now + max(b.next(), interval if interval > 0 else 0)
+                self._still_sched.fail(cid, now, interval)
             return                 # at most one snapshot request per tick

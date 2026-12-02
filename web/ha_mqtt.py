@@ -9,6 +9,10 @@ Entities (one HA device "Camwall"):
   binary_sensor  <name> online  state  <base>/display/<name>/online  (ON/OFF, connectivity)
   switch         <popup name>   state  <base>/popup/<id>/state       (ON/OFF)
                                 command <base>/popup/<id>/set
+  sensor         <camera> state / last error   <base>/camera/<id>/state, .../error  (diagnostic)
+  sensor         <camera> battery / Wi-Fi signal (Ring)  <base>/camera/<id>/battery, .../wifi
+  button         <camera> retry (and wake for on-demand Ring)  <base>/camera/<id>/retry/set, .../wake/set
+  sensor         camwall CPU / camwall GPU     <base>/server/cpu, <base>/server/gpu  (%)
 Other topics:
   <base>/status                  online/offline (availability, last will), retained
   <base>/display/<name>/state    JSON {"show","effective","viewers","popups"}, retained
@@ -20,6 +24,7 @@ Retained command messages are ignored, so an old command is never replayed
 at startup; state topics are published (retained) from camwall's own state.
 """
 import json
+import re
 import threading
 import time
 
@@ -27,6 +32,10 @@ try:
     import paho.mqtt.client as mqtt
 except ImportError:  # only needed when MQTT is enabled
     mqtt = None
+
+
+CAM_ID = re.compile(r"^[A-Za-z0-9_-]{1,40}$")
+CAMERA_ACTIONS = ("retry", "wake")
 
 
 def _log(msg):
@@ -131,7 +140,8 @@ class Bridge:
         _log(f"connected to {self.host}:{self.port}")
         client.publish(self.avail, "online", qos=1, retain=True)
         client.subscribe([(f"{self.base}/display/+/show/set", 1), (f"{self.base}/popup/+/set", 1),
-                          (f"{self.base}/audio/+/set", 1), (f"{self.base}/audio/+/+/set", 1)])
+                          (f"{self.base}/audio/+/set", 1), (f"{self.base}/audio/+/+/set", 1),
+                          (f"{self.base}/camera/+/+/set", 1)])
         with self.lock:
             self.cache = {}  # the broker may have lost retained state: publish it all
         self.kick()
@@ -193,8 +203,26 @@ class Bridge:
             except (ValueError, LookupError) as e:
                 _log(f"{topic}: {e}")
             self.kick()  # re-assert the state even if nothing changed
+        elif len(parts) == 4 and parts[0] == "camera" and parts[2] in CAMERA_ACTIONS and parts[3] == "set":
+            fn = getattr(self.core, "camera_action", None)
+            if fn is None or not CAM_ID.match(parts[1]):
+                return
+            cid, action = parts[1], parts[2]
+
+            def run():   # off the network thread: the streamer may take a few seconds
+                try:
+                    res = fn(cid, action)
+                    if isinstance(res, dict) and res.get("error"):
+                        _log(f"{topic}: {res['error']}")
+                except Exception as e:  # noqa: BLE001
+                    _log(f"{topic}: {e}")
+                self.kick()
+            self.spawn(run)
         elif parts[0] == "audio" and len(parts) in (3, 4) and parts[-1] == "set":
             self.handle_audio(topic, parts[1], parts[2] if len(parts) == 4 else None, data, text)
+
+    def spawn(self, fn):
+        threading.Thread(target=fn, name="mqtt-camera-action", daemon=True).start()
 
     def handle_audio(self, topic, pid, sub, data, text):
         """Audio commands. sub: None (JSON command topic), sound, stop, volume, url."""
@@ -246,7 +274,8 @@ class Bridge:
         # origin: recommended by Home Assistant's MQTT discovery (shown in its logs).
         common = {"availability_topic": self.avail, "device": device,
                   "origin": {"name": "camwall", "sw_version": version}}
-        cams = [f"camera:{c['id']}" for c in core.cameras()]
+        cam_list = core.cameras()
+        cams = [f"camera:{c['id']}" for c in cam_list]
         if getattr(core, "streamer_cameras", lambda: [])() is None:
             # Streamer briefly unreachable: keep discovered (Ring) cameras so
             # HA's select options do not flap.
@@ -292,6 +321,7 @@ class Bridge:
                 out[f"{t}/url"] = ""
                 out[f"{t}/volume"] = str(round((0 if pl["muted"] else pl["volume"]) * 100))
                 out[f"{t}/state"] = pl["state"]
+        self._build_health(out, common, cam_list)
         for p in core.POPUPS.listing():
             t = f"{base}/popup/{p['id']}"
             out[f"{disc}/switch/{base}/popup_{p['id']}/config"] = json.dumps(dict(
@@ -301,6 +331,59 @@ class Bridge:
                 icon="mdi:alert-circle-outline"))
             out[f"{t}/state"] = "ON" if p["on"] else "OFF"
         return out
+
+    def _build_health(self, out, common, cams):
+        """Per-camera state / last error (+ battery and Wi-Fi for Ring cameras),
+        retry / wake buttons, and the server's CPU and GPU load."""
+        core, base, disc = self.core, self.base, self.disc
+        for c in cams or []:
+            cid = c.get("id")
+            if not isinstance(cid, str) or not CAM_ID.match(cid):
+                continue
+            nm, t, uid = c.get("name") or cid, f"{base}/camera/{cid}", f"{base}_camera_{cid}"
+            ent = lambda comp, suffix: f"{disc}/{comp}/{base}/camera_{cid}_{suffix}/config"  # noqa: E731
+            out[ent("sensor", "state")] = json.dumps(dict(common, name=f"{nm} state", unique_id=uid + "_state",
+                state_topic=f"{t}/state", icon="mdi:cctv", entity_category="diagnostic"))
+            out[ent("sensor", "error")] = json.dumps(dict(common, name=f"{nm} last error", unique_id=uid + "_error",
+                state_topic=f"{t}/error", icon="mdi:alert-outline", entity_category="diagnostic"))
+            out[f"{t}/state"] = str(c.get("state") or "unknown")
+            err = c.get("error")
+            out[f"{t}/error"] = (str(err)[:250] if err else "none")
+            out[ent("button", "retry")] = json.dumps(dict(common, name=f"{nm} retry", unique_id=uid + "_retry",
+                command_topic=f"{t}/retry/set", payload_press="PRESS", icon="mdi:refresh",
+                entity_category="diagnostic"))
+            ring = c.get("ring") if isinstance(c.get("ring"), dict) else None
+            if c.get("kind") in ("ring", "ring-mqtt") and c.get("on_demand"):
+                out[ent("button", "wake")] = json.dumps(dict(common, name=f"{nm} wake", unique_id=uid + "_wake",
+                    command_topic=f"{t}/wake/set", payload_press="PRESS", icon="mdi:alarm"))
+            if ring and isinstance(ring.get("battery_level"), (int, float)) and not isinstance(ring.get("battery_level"), bool):
+                out[ent("sensor", "battery")] = json.dumps(dict(common, name=f"{nm} battery", unique_id=uid + "_battery",
+                    state_topic=f"{t}/battery", device_class="battery", unit_of_measurement="%",
+                    state_class="measurement", entity_category="diagnostic"))
+                out[f"{t}/battery"] = str(int(round(ring["battery_level"])))
+            if ring and isinstance(ring.get("wifi_rssi"), (int, float)) and not isinstance(ring.get("wifi_rssi"), bool):
+                out[ent("sensor", "wifi")] = json.dumps(dict(common, name=f"{nm} Wi-Fi signal", unique_id=uid + "_wifi",
+                    state_topic=f"{t}/wifi", device_class="signal_strength", unit_of_measurement="dBm",
+                    state_class="measurement", entity_category="diagnostic"))
+                out[f"{t}/wifi"] = str(int(round(ring["wifi_rssi"])))
+        brief = None
+        fn = getattr(core, "health_brief", None)
+        if fn is not None:
+            try:
+                brief = fn()
+            except Exception:      # noqa: BLE001 - health numbers are optional
+                brief = None
+        if isinstance(brief, dict):
+            for key, label, icon in (("cpu_pct", "CPU", "mdi:cpu-64-bit"), ("gpu_pct", "GPU", "mdi:expansion-card")):
+                v = brief.get(key)
+                if not isinstance(v, (int, float)) or isinstance(v, bool):
+                    continue
+                suffix = key.split("_")[0]
+                out[f"{disc}/sensor/{base}/server_{suffix}/config"] = json.dumps(dict(
+                    common, name=f"camwall {label}", unique_id=f"{base}_server_{suffix}",
+                    state_topic=f"{base}/server/{suffix}", unit_of_measurement="%", state_class="measurement",
+                    icon=icon, entity_category="diagnostic"))
+                out[f"{base}/server/{suffix}"] = str(round(float(v), 1))
 
     def _publish(self, topic, payload):
         info = self.client.publish(topic, payload, qos=1, retain=True)
@@ -343,6 +426,131 @@ class Bridge:
 
 def start(cfg, core):
     return Bridge(cfg, core).start()
+
+
+# ------------------------------------------------------------------ connection test
+CONNACK_TEXT = {
+    1: ("bad_protocol", "The broker refused the MQTT protocol version (3.1.1).",
+        "Use a current broker such as Mosquitto 1.4 or later."),
+    2: ("client_rejected", "The broker rejected camwall's client id.", "Check the broker's client id rules."),
+    3: ("broker_unavailable", "The broker is running but not accepting connections right now.",
+        "Try again in a minute, or restart the broker."),
+    4: ("auth_failed", "Wrong MQTT user name or password.",
+        "In Home Assistant: Settings > People > Users (or the Mosquitto add-on's logins); use that user here."),
+    5: ("not_authorized", "The broker says this user is not allowed to connect.",
+        "Give the user access on the broker, or use another user."),
+}
+
+
+def _mqtt_str(s):
+    b = s.encode("utf-8")
+    return len(b).to_bytes(2, "big") + b
+
+
+def _remaining_length(n):
+    out = bytearray()
+    while True:
+        byte, n = n % 128, n // 128
+        out.append(byte | (0x80 if n else 0))
+        if not n:
+            return bytes(out)
+
+
+def connect_packet(client_id, username=None, password=None, keepalive=10):
+    flags = 0x02                                   # clean session
+    payload = _mqtt_str(client_id)
+    if username:
+        flags |= 0x80
+        payload += _mqtt_str(username)
+        if password:
+            flags |= 0x40
+            payload += _mqtt_str(password)
+    var = _mqtt_str("MQTT") + bytes([4, flags]) + keepalive.to_bytes(2, "big")
+    body = var + payload
+    return bytes([0x10]) + _remaining_length(len(body)) + body
+
+
+def test_connection(host, port=1883, username="", password="", timeout=5.0):
+    """Connect once with these values (MQTT 3.1.1 CONNECT/CONNACK, standard
+    library only), then disconnect. Never raises; never echoes the password.
+    -> {"ok", "stage", "code", "message", "hint", "ms"}"""
+    import socket
+    t0 = time.monotonic()
+
+    def res(ok, stage, code, message, hint=None):
+        out = {"ok": ok, "stage": stage, "code": code, "message": message,
+               "ms": int((time.monotonic() - t0) * 1000)}
+        if hint:
+            out["hint"] = hint
+        if not ok:
+            out["error"] = message
+        return out
+
+    host = str(host or "").strip()
+    if not host:
+        return res(False, "input", "host_missing", "Enter the broker host first.",
+                   "Usually the Home Assistant address, for example homeassistant.local.")
+    try:
+        port = int(port)
+        if not 1 <= port <= 65535:
+            raise ValueError
+    except (TypeError, ValueError):
+        return res(False, "input", "bad_port", "The port must be a number from 1 to 65535.", "MQTT normally uses 1883.")
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except (socket.gaierror, UnicodeError):
+        return res(False, "resolve", "dns", f"Cannot find a computer called {host!r} on the network.",
+                   "Check the spelling, or use the broker's IP address.")
+    try:
+        sock = socket.create_connection(infos[0][4][:2], timeout=timeout)
+    except socket.timeout:
+        return res(False, "connect", "timeout", f"{host}:{port} did not answer within {timeout:g} s.",
+                   "A firewall may block the port, or the broker is on another network.")
+    except ConnectionRefusedError:
+        return res(False, "connect", "refused", f"{host} refused the connection on port {port}.",
+                   "Nothing listens there: is the MQTT broker (e.g. the Mosquitto add-on) installed and started?")
+    except OSError as e:
+        return res(False, "connect", "unreachable", f"Cannot reach {host}:{port} ({e.strerror or e}).",
+                   "Check the address and that this server can reach that network.")
+    try:
+        sock.settimeout(timeout)
+        sock.sendall(connect_packet("camwall-test-" + str(int(time.time() * 1000) % 100000), username or None,
+                                    password or None))
+        data = b""
+        while len(data) < 4:
+            chunk = sock.recv(4 - len(data))
+            if not chunk:
+                break
+            data += chunk
+        if len(data) < 4 or data[0] != 0x20:
+            if not data:
+                return res(False, "handshake", "closed",
+                           "The broker closed the connection without answering.",
+                           "Is this really an MQTT port (not TLS 8883 or a WebSocket port)? "
+                           "Some brokers also drop clients that send no user name.")
+            return res(False, "handshake", "not_mqtt", f"{host}:{port} answered, but not like an MQTT broker.",
+                       "Check the port: MQTT is normally 1883.")
+        rc = data[3]
+        if rc == 0:
+            try:
+                sock.sendall(b"\xe0\x00")          # DISCONNECT
+            except OSError:
+                pass
+            return res(True, "done", "ok", f"Connected to {host}:{port} and signed in" +
+                       (f" as {username}." if username else " (no user name)."))
+        code, msg, hint = CONNACK_TEXT.get(rc, ("refused", f"The broker refused the connection (code {rc}).", None))
+        return res(False, "auth", code, msg, hint)
+    except socket.timeout:
+        return res(False, "handshake", "timeout", "The broker accepted the connection but never answered.",
+                   "Is this an MQTT port? TLS-only ports (8883) are not supported.")
+    except OSError as e:
+        return res(False, "handshake", "reset", f"The connection broke during sign-in ({e.strerror or e}).",
+                   "Check the port and the broker's log.")
+    finally:
+        try:
+            sock.close()
+        except OSError:
+            pass
 
 
 class Manager:
