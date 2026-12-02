@@ -36,15 +36,22 @@ function newLayout() {
     idle_url: "",        // page shown when idle, e.g. the Immich Kiosk address
     default: "cameras",  // "cameras" or "idle": shown when nothing switched the display
     gap: 0,              // spacing used by the editor's auto layouts
-    tiles: [],           // {id, camera, x, y, w, h, fit, zoom, fx, fy, radius, label, large}
+    live_indicator: "text",        // per-tile live badge: "off" | "dot" | "text" (dot + LIVE / reason)
+    live_corner: "bottom-right",   // where it sits; the name label is top-left
+    tiles: [],           // {id, camera, x, y, w, h, fit, zoom, fx, fy, radius, label, large, live_indicator?}
   };
 }
+
+const LIVE_MODES = ["off", "dot", "text"];
+const LIVE_CORNERS = ["top-left", "top-right", "bottom-left", "bottom-right"];
 
 // Fill in keys missing from layouts saved by older versions.
 function normalizeLayout(saved) {
   const layout = Object.assign(newLayout(), saved || {});
   if (!Array.isArray(layout.tiles)) layout.tiles = [];
   if (layout.default !== "idle") layout.default = "cameras";
+  if (LIVE_MODES.indexOf(layout.live_indicator) < 0) layout.live_indicator = "text";
+  if (LIVE_CORNERS.indexOf(layout.live_corner) < 0) layout.live_corner = "bottom-right";
   // Only web pages in the idle iframe (never javascript: or data: URLs).
   if (typeof layout.idle_url !== "string" || !/^https?:\/\//i.test(layout.idle_url.trim())) layout.idle_url = "";
   return layout;
@@ -152,6 +159,151 @@ function stillAge(at) {
   if (s < 3600) return Math.round(s / 60) + " min";
   if (s < 172800) return Math.round(s / 3600) + " h";
   return Math.round(s / 86400) + " d";
+}
+
+// Short words for a camera tile that is not playing: the server's reason when
+// the camera is in error, "waking" while an on-demand (Ring) camera starts, else
+// the player's own state. info: the camera from /api/config (or null).
+function camStateText(info, state, detail) {
+  const short = function (s, n) {
+    s = String(s || "");
+    return s.length > n ? s.slice(0, n - 1) + "…" : s;
+  };
+  if (info && info.state === "error" && info.error) return short(info.error, 40);
+  if (info && info.on_demand) {
+    if (state === "connecting" || state === "stalled" || state === "waiting") {
+      if (info.state === "waking") return info.battery === true ? "waking camera…" : "waking…";
+      if (info.state === "starting") {
+        if (info.stage && info.stage !== "live") return short(info.stage, 30) + "…";
+        if (info.battery === true) return "waking camera…";
+      }
+    }
+    // Not running until someone looks: that is normal, so a calm word instead of an error.
+    const calm = { waiting: "standby", connecting: "starting", stalled: "starting", error: "standby" };
+    return calm[state] || detail || state;
+  }
+  const texts = { waiting: "offline", connecting: "connecting", stalled: "reconnecting", error: "no connection" };
+  return texts[state] || detail || state;
+}
+
+// Which live indicator a tile gets: the tile's own setting, else the profile's;
+// a ?live=0|1|dot|text URL value wins over both ("1" = on, as text unless the
+// tile/profile asked for the dot only).
+function liveModeFor(layout, tile, override) {
+  let m = tile && LIVE_MODES.indexOf(tile.live_indicator) >= 0 ? tile.live_indicator : layout.live_indicator;
+  if (LIVE_MODES.indexOf(m) < 0) m = "text";
+  if (override === "0" || override === "off") return "off";
+  if (override === "dot" || override === "text") return override;
+  if (override === "1" && m === "off") return "text";
+  return m;
+}
+// The corner, moved off the name label (top-left) when the tile shows one.
+function liveCornerFor(layout, tile) {
+  const c = LIVE_CORNERS.indexOf(layout.live_corner) >= 0 ? layout.live_corner : "bottom-right";
+  return c === "top-left" && tile && tile.label ? "top-right" : c;
+}
+
+// Live indicator of one tile: a small translucent pill with a dot, "LIVE" while
+// the <video> really shows new frames, else a grey dot and a short reason.
+// "Live" is frame progress, not the connection: requestVideoFrameCallback where
+// the browser has it, else webkitDecodedFrameCount / getVideoPlaybackQuality,
+// else currentTime moving; a frame within LIVE_FRESH_MS counts. Flips between
+// live and not live only once the new value held for LIVE_SETTLE_MS (no flicker).
+//   const ind = makeLiveIndicator(video); tile.appendChild(ind.el);
+//   ind.setOptions(mode, corner); ind.setSize(fontPx);
+//   ind.update(mayBeLive, reasonText);   // mayBeLive: playing and no still over the video
+//   ind.destroy();
+const LIVE_FRESH_MS = 2000, LIVE_SETTLE_MS = 1000, LIVE_POLL_MS = 400;
+function makeLiveIndicator(video) {
+  const el = document.createElement("div");
+  const dot = document.createElement("span");
+  const txt = document.createElement("span");
+  dot.className = "live-dot";
+  txt.className = "live-text";
+  el.appendChild(dot);
+  el.appendChild(txt);
+  let mode = "text", corner = "bottom-right", allowed = false, reason = "";
+  let shown = false, pending = null, pendingSince = 0, lastFrame = 0, lastCount = -1, lastTime = -1;
+  let rvfc = null, alive = true, lastHtml = null;
+  const hasRvfc = typeof video.requestVideoFrameCallback === "function";
+  function onFrame() {
+    if (!alive) return;
+    lastFrame = Date.now();
+    rvfc = video.requestVideoFrameCallback(onFrame);
+  }
+  if (hasRvfc) rvfc = video.requestVideoFrameCallback(onFrame);
+  function frameCount() {
+    if (typeof video.webkitDecodedFrameCount === "number") return video.webkitDecodedFrameCount;
+    if (typeof video.getVideoPlaybackQuality === "function") {
+      try { return video.getVideoPlaybackQuality().totalVideoFrames; } catch (e) { /* ignore */ }
+    }
+    return -1;
+  }
+  function render() {
+    const text = mode === "text" ? (shown ? "LIVE" : reason) : "";
+    const cls = "live c-" + corner + (shown ? " on" : "") + (mode === "off" ? " off" : "") + (text ? "" : " bare");
+    const key = cls + "|" + text;
+    if (key === lastHtml) return;
+    lastHtml = key;
+    el.className = cls;
+    txt.textContent = text;
+    el.title = shown ? "Live" : "Not live" + (reason ? ": " + reason : "");
+  }
+  function poll() {
+    if (!alive) return;
+    const now = Date.now();
+    if (!hasRvfc) {
+      const n = frameCount();
+      if (n >= 0) {
+        if (lastCount >= 0 && n > lastCount) lastFrame = now;
+        lastCount = n;
+      } else {
+        const t = video.currentTime || 0;
+        if (lastTime >= 0 && t > lastTime) lastFrame = now;
+        lastTime = t;
+      }
+    }
+    const live = allowed && !video.paused && video.readyState >= 2 && now - lastFrame < LIVE_FRESH_MS;
+    if (live === shown) { pending = null; return; }
+    if (pending !== live) { pending = live; pendingSince = now; return; }
+    if (now - pendingSince >= LIVE_SETTLE_MS) {
+      shown = live;
+      pending = null;
+      render();
+    }
+  }
+  const timer = setInterval(poll, LIVE_POLL_MS);
+  render();
+  return {
+    el: el,
+    setOptions: function (m, c) {
+      mode = LIVE_MODES.indexOf(m) >= 0 ? m : "text";
+      corner = LIVE_CORNERS.indexOf(c) >= 0 ? c : "bottom-right";
+      render();
+    },
+    // font size in the tile's own CSS px (the pill's padding and offsets follow it)
+    setSize: function (px) { el.style.fontSize = Math.round(px * 10) / 10 + "px"; },
+    update: function (mayBeLive, why) {
+      allowed = !!mayBeLive;
+      reason = why || "";
+      render();
+      poll();
+    },
+    live: function () { return shown; },
+    destroy: function () {
+      alive = false;
+      clearInterval(timer);
+      if (hasRvfc && rvfc !== null && typeof video.cancelVideoFrameCallback === "function") {
+        try { video.cancelVideoFrameCallback(rvfc); } catch (e) { /* ignore */ }
+      }
+      if (el.parentNode) el.parentNode.removeChild(el);
+    },
+  };
+}
+// On-screen text size (CSS px) for a tile whose shorter side is `side` screen px:
+// 10 px on small tiles, growing gently to 12 px on large ones.
+function liveFontPx(side) {
+  return Math.max(10, Math.min(12, 9.5 + (side > 0 ? side : 0) / 400));
 }
 
 // Screen rotation in degrees clockwise: exactly "0", "90", "180" or "270"

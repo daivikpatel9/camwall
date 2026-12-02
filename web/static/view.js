@@ -198,6 +198,7 @@ var CamView = (function () {
       for (let i = 0; i < wall.length; i++) {
         Player.detach(wall[i].video);
         if (wall[i].snap) wall[i].snap.destroy();
+        if (wall[i].ind) wall[i].ind.destroy();
       }
       wall = [];
       canvasEl.innerHTML = "";
@@ -235,6 +236,14 @@ var CamView = (function () {
         const status = document.createElement("div");
         status.className = "status";
         el.appendChild(status);
+        const liveMode = t.camera ? liveModeFor(layout, t, query.live) : "off";
+        let ind = null;
+        if (liveMode !== "off") {
+          ind = makeLiveIndicator(video);
+          ind.setOptions(liveMode, liveCornerFor(layout, t));
+          el.appendChild(ind.el);
+          el.className += " li";
+        }
         if (t.label) {
           const label = document.createElement("div");
           label.className = "label";
@@ -248,7 +257,7 @@ var CamView = (function () {
           el.appendChild(stats);
         }
         canvasEl.appendChild(el);
-        const entry = { tile: t, el: el, video: video, status: status, stats: stats, snap: snap };
+        const entry = { tile: t, el: el, video: video, status: status, stats: stats, snap: snap, ind: ind };
         entryRef.e = entry;
         wall.push(entry);
         placeTile(entry);
@@ -307,7 +316,10 @@ var CamView = (function () {
 
     // The returned handler re-renders with fresh camera info on .refresh()
     // (after /api/config was polled again).
-    function stateHandler(el, status, cam, snap) {
+    // ind: the tile's live indicator (or null). While it is on, it carries the
+    // state and the still's age itself, so the old still badge is hidden (CSS
+    // .li); a tile with no still keeps its centred line and the pill shows only the dot.
+    function stateHandler(el, status, cam, snap, ind) {
       const label = camNames[cam] || cam;
       let last = null;
       const fn = function (state, detail) {
@@ -319,40 +331,27 @@ var CamView = (function () {
         const still = !playing && !!snap && snap.shown();
         el.className = el.className.replace(/\s*\b(playing|still)\b/g, "") + (playing ? " playing" : "") +
           (still ? " still" : "");
-        if (playing) { status.textContent = ""; return; }
+        if (playing) {
+          status.textContent = "";
+          // LIVE once frames are seen; until then (or if they stop before the player
+          // notices) just the grey dot: the video covers the still, so no picture age.
+          if (ind) ind.update(true, "");
+          return;
+        }
         const info = cameraInfo(cam);
         const age = still && info ? stillAge(info.still_at) : "";
-        status.textContent = (still ? "" : label + " · ") + tileText(cam, state, detail) + (age ? " · " + age + " ago" : "");
+        const why = tileText(cam, state, detail) + (age ? " · " + age + " ago" : "");
+        status.textContent = (still ? "" : label + " · ") + why;
+        if (ind) ind.update(false, still ? why : "");
       };
       fn.refresh = function () { if (last) fn(last[0], last[1]); };
       fn.playing = function () { return !!last && last[0] === "playing"; };
       return fn;
     }
 
-    function shortText(s, n) {
-      s = String(s || "");
-      return s.length > n ? s.slice(0, n - 1) + "\u2026" : s;
-    }
-
-    // Tile status line: the server's reason when the camera is in error, "waking"
-    // while an on-demand (Ring) camera starts, else the player's own state.
+    // Tile status line (see camStateText in common.js).
     function tileText(cam, state, detail) {
-      const info = cameraInfo(cam);
-      if (info && info.state === "error" && info.error) return shortText(info.error, 40);
-      if (info && info.on_demand) {
-        if (state === "connecting" || state === "stalled" || state === "waiting") {
-          if (info.state === "waking") return info.battery === true ? "waking camera\u2026" : "waking\u2026";
-          if (info.state === "starting") {
-            if (info.stage && info.stage !== "live") return shortText(info.stage, 30) + "\u2026";
-            if (info.battery === true) return "waking camera\u2026";
-          }
-        }
-        // Not running until someone looks: that is normal, so a calm word instead of an error.
-        const calm = { waiting: "standby", connecting: "starting", stalled: "starting", error: "standby" };
-        return calm[state] || detail || state;
-      }
-      const texts = { waiting: "offline", connecting: "connecting", stalled: "reconnecting", error: "no connection" };
-      return texts[state] || detail || state;
+      return camStateText(cameraInfo(cam), state, detail);
     }
 
     function eachHandler(fn) {
@@ -368,6 +367,25 @@ var CamView = (function () {
       canvasEl.style.transform = tr.css;
       scaleX = tr.sx;
       scaleY = tr.sy;
+      sizeIndicators();
+    }
+
+    // The indicator lives inside the scaled canvas: its size is set in canvas
+    // px so that it comes out at liveFontPx() on the real screen.
+    function sizeIndicators() {
+      const s = Math.min(scaleX, scaleY) || 1;
+      for (let i = 0; i < wall.length; i++) {
+        const w = wall[i];
+        if (!w.ind) continue;
+        const px = liveFontPx(Math.min(w.tile.w, w.tile.h) * s) / s;
+        w.ind.setSize(px);
+        // ?stats=1 numbers sit bottom-right too: lift them above the pill.
+        if (w.stats) w.stats.style.bottom = w.ind.el.className.indexOf("c-bottom-right") >= 0 ? Math.round(6 + px * 2.4) + "px" : "";
+      }
+      if (single && single.ind) {
+        const v = viewport();
+        single.ind.setSize(liveFontPx(Math.min(v.w, v.h)));
+      }
     }
 
     // -------------------------------------------------------- show modes
@@ -414,7 +432,7 @@ var CamView = (function () {
         for (let i = 0; i < wall.length; i++) {
           const w = wall[i];
           if (w.tile.camera) {
-            w.onState = stateHandler(w.el, w.status, w.tile.camera, w.snap);
+            w.onState = stateHandler(w.el, w.status, w.tile.camera, w.snap, w.ind);
             Player.attach(w.video, w.tile.camera, w.onState);
           }
         }
@@ -494,20 +512,34 @@ var CamView = (function () {
           el.appendChild(stats);
         }
         host().appendChild(el);
-        single = { el: el, video: video, status: status, stats: stats, cam: null };
+        single = { el: el, video: video, status: status, stats: stats, cam: null, ind: null };
       }
       single.el.style.display = "block";
       if (layout) single.el.style.background = layout.background;
+      // Full-screen camera: the profile's indicator setting (no tile, no label).
+      const liveMode = layout ? liveModeFor(layout, null, query.live) : "off";
+      if (liveMode === "off" && single.ind) { single.ind.destroy(); single.ind = null; single.cam = null; }
+      if (liveMode !== "off" && !single.ind) {
+        single.ind = makeLiveIndicator(single.video);
+        single.el.insertBefore(single.ind.el, single.stats || null);
+        single.cam = null;   // re-attach below so the new indicator gets the state
+      }
+      if (single.ind) {
+        single.ind.setOptions(liveMode, liveCornerFor(layout, null));
+        const v = viewport(), px = liveFontPx(Math.min(v.w, v.h));
+        single.ind.setSize(px);
+        if (single.stats) single.stats.style.bottom = liveCornerFor(layout, null) === "bottom-right" ? Math.round(6 + px * 2.4) + "px" : "";
+      } else if (single.stats) single.stats.style.bottom = "";
       if (single.cam !== cam) {
         single.cam = cam;
-        single.el.className = "";
+        single.el.className = single.ind ? "li" : "";
         if (single.snap) { single.snap.destroy(); single.el.removeChild(single.snap.img); }
         const info = cameraInfo(cam);
         single.snap = makeSnapshot(cam, !!(info && info.has_snapshot), {
           onChange: function () { if (single && single.onState) single.onState.refresh(); },
         });
         single.el.insertBefore(single.snap.img, single.status);
-        single.onState = stateHandler(single.el, single.status, cam, single.snap);
+        single.onState = stateHandler(single.el, single.status, cam, single.snap, single.ind);
         Player.attach(single.video, cam, single.onState);
       }
     }
@@ -529,8 +561,10 @@ var CamView = (function () {
       }
       for (let i = 0; i < wall.length; i++) {
         if (wall[i].snap) { wall[i].snap.setPlaying(true); wall[i].snap.suspend(); }
+        if (wall[i].ind) wall[i].ind.update(false, "idle");
       }
       if (single && single.snap) single.snap.suspend();
+      if (single && single.ind) single.ind.update(false, "idle");
       stopStats();
       stopHealth();
       clearInterval(cfgTimer);
@@ -800,6 +834,7 @@ var CamView = (function () {
       clearWall();
       Player.stopAll();
       if (single && single.snap) single.snap.destroy();
+      if (single && single.ind) single.ind.destroy();
       [single && single.el, idleFrame, popupLayer, idleMsgEl].forEach(function (el) {
         if (el && el.parentNode) el.parentNode.removeChild(el);
       });

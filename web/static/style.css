@@ -705,6 +705,33 @@ body.view.nocursor, body.view.nocursor * { cursor: none !important; }
   position: absolute; right: 6px; bottom: 6px; padding: 2px 7px; border-radius: 4px;
   background: rgba(0, 0, 0, .6); color: #ddd; font: 12px ui-monospace, Consolas, monospace; pointer-events: none;
 }
+/* Live indicator (common.js makeLiveIndicator): a small translucent pill in one
+   corner, green dot + LIVE while frames advance, grey dot + reason otherwise.
+   Its font-size is set per tile; padding and offsets follow it in em.
+   With the indicator on, it replaces the still's corner badge (.li). */
+.live {
+  position: absolute; z-index: 2; max-width: 70%; padding: .3em .6em .3em .5em; border-radius: 1em;
+  background: rgba(0, 0, 0, .45); color: #f2f2f2; font-size: 11px; line-height: 1.1; font-weight: 600;
+  letter-spacing: .03em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; pointer-events: none;
+  text-shadow: 0 0 2px rgba(0, 0, 0, .6);
+}
+.live.off { display: none; }
+.live.bare { padding: .35em; }
+.live.c-top-left { left: .55em; top: .55em; }
+.live.c-top-right { right: .55em; top: .55em; }
+.live.c-bottom-left { left: .55em; bottom: .55em; }
+.live.c-bottom-right { right: .55em; bottom: .55em; }
+.cam-thumb .still-tag .live-dot { margin-right: .45em; }
+.live .live-dot, .cam-thumb .still-tag .live-dot {
+  display: inline-block; width: .62em; height: .62em; border-radius: 50%; vertical-align: .02em;
+  background: #9aa1a8; box-shadow: 0 0 0 1px rgba(0, 0, 0, .35);
+}
+.live.on .live-dot { background: #3ccf6e; }
+.live .live-text { margin-left: .4em; font-weight: 500; }
+.live.on .live-text { font-weight: 700; }
+.live.bare .live-text { display: none; }
+.tile.li.still .status, #single.li.still .status { display: none; }
+.etile .live { z-index: auto; }   /* under the editor's outline, caption and handles */
 #single { position: fixed; left: 0; top: 0; width: 100%; height: 100%; background: #000; display: none; z-index: 2; }
 #idle {
   position: fixed; left: 0; top: 0; width: 100%; height: 100%; border: 0; margin: 0; padding: 0;

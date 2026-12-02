@@ -124,11 +124,18 @@ function syncTiles() {
         h.dataset.dir = d;
         return h;
       });
-      e.append(video, status, el("div", { class: "outline" }), cap, ...handles);
+      const ind = makeLiveIndicator(video);   // as on the wall (view.js)
+      e.append(video, status, ind.el, el("div", { class: "outline" }), cap, ...handles);
       canvas.append(e);
-      r = { el: e, video, cap, status, handles, cam: null };
+      r = { el: e, video, cap, status, handles, cam: null, ind };
       tileEls.set(t.id, r);
     }
+    // Live indicator exactly as the wall shows it: its setting, its corner and
+    // its size on the real screen (the preview then scales it down with the rest).
+    const liveMode = t.camera ? liveModeFor(layout, t) : "off";
+    r.ind.setOptions(liveMode, liveCornerFor(layout, t));
+    const scr = Math.min(geo.tr.sx, geo.tr.sy) || 1;
+    r.ind.setSize(liveFontPx(Math.min(t.w, t.h) * scr) / scr);
     const e = r.el;
     e.classList.toggle("sel", t.id === selected);
     Object.assign(e.style, { left: t.x + "px", top: t.y + "px", width: t.w + "px", height: t.h + "px", zIndex: i + 1 });
@@ -149,21 +156,29 @@ function syncTiles() {
       if (r.snap) { r.snap.destroy(); r.snap.img.remove(); r.snap = null; }
       if (t.camera) {
         const ci = camInfo(t.camera) || {};
-        const snap = r.snap = makeSnapshot(t.camera, !!ci.has_snapshot);
+        let last = null;
+        const onState = (state, detail) => {
+          last = [state, detail];
+          const playing = state === "playing";
+          snap.setPlaying(playing);
+          const why = camStateText(camInfo(t.camera), state, detail);
+          r.status.textContent = playing ? "" : camName(t.camera) + " · " + why;
+          // the same words as the wall: a still on screen gets reason + age in the pill
+          const still = !playing && snap.shown(), age = still ? stillAge((camInfo(t.camera) || {}).still_at) : "";
+          r.ind.update(playing, still ? why + (age ? ` · ${age} ago` : "") : "");
+        };
+        const snap = r.snap = makeSnapshot(t.camera, !!ci.has_snapshot, { onChange: () => { if (last) onState(...last); } });
         r.video.after(snap.img);
         placeVideo(t, r.video);
-        const words = ci.on_demand ? { waiting: "standby", connecting: "starting", stalled: "starting", error: "standby" } : {};
-        Player.attach(r.video, t.camera, (state) => {
-          snap.setPlaying(state === "playing");
-          r.status.textContent = state === "playing" ? "" : camName(t.camera) + " · " + (words[state] || state);
-        });
-      } else { Player.detach(r.video); r.status.textContent = "no camera"; }
+        Player.attach(r.video, t.camera, onState);
+      } else { Player.detach(r.video); r.status.textContent = "no camera"; r.ind.update(false, ""); }
     }
   });
   for (const [id, r] of tileEls) {
     if (seen.has(id)) continue;
     Player.detach(r.video);
     if (r.snap) r.snap.destroy();
+    r.ind.destroy();
     r.el.remove();
     tileEls.delete(id);
   }
@@ -216,6 +231,7 @@ function stopVideo(e) {
   for (const r of tileEls.values()) {
     r.cam = null;
     if (r.snap) { r.snap.destroy(); r.snap.img.remove(); r.snap = null; }
+    r.ind.update(false, "idle");
   }
 }
 
@@ -269,6 +285,7 @@ function renderSide() {
     setVal("tx", t.x); setVal("ty", t.y); setVal("tw", t.w); setVal("th", t.h);
     for (const b of $("tfit").children) b.classList.toggle("on", b.dataset.fit === t.fit);
     $("tlabel").checked = !!t.label;
+    setVal("tlive", LIVE_MODES.includes(t.live_indicator) ? t.live_indicator : "");
     $("tlarge").checked = !!t.large;
     setVal("tradius", t.radius || 0);
     setVal("tzoom", t.zoom || 1);
@@ -283,6 +300,7 @@ function renderSide() {
   setVal("dw", layout.width); setVal("dh", layout.height);
   setVal("dfit", layout.fit); setVal("dbg", layout.background);
   setVal("didle", layout.idle_url); setVal("ddefault", layout.default);
+  setVal("dlive", layout.live_indicator); setVal("dlivecorner", layout.live_corner);
   const size = `${layout.width}x${layout.height}`;
   setVal("preset", [...$("preset").options].some((o) => o.value === size) ? size : "");
   renderDetected();
@@ -364,6 +382,7 @@ onTile("ty", (t, e) => { t.y = +e.value; });
 onTile("tw", (t, e) => { t.w = +e.value; });
 onTile("th", (t, e) => { t.h = +e.value; });
 onTile("tlabel", (t, e) => { t.label = e.checked; });
+onTile("tlive", (t, e) => { if (e.value) t.live_indicator = e.value; else delete t.live_indicator; });
 $("tfit").addEventListener("click", (e) => {
   const fit = e.target.dataset.fit, t = tile(selected);
   if (fit && t && t.fit !== fit) change(() => { t.fit = fit; });
@@ -416,6 +435,8 @@ function showIdleResult(r) {
 }
 $("idleCheck").onclick = checkIdle;
 onDisplay("ddefault", (e) => { layout.default = e.value; });
+onDisplay("dlive", (e) => { layout.live_indicator = e.value; });
+onDisplay("dlivecorner", (e) => { layout.live_corner = e.value; });
 onDisplay("dgap", (e) => { layout.gap = Math.max(0, Math.min(200, +e.value || 0)); });
 onDisplay("preset", (e) => { if (e.value) [layout.width, layout.height] = e.value.split("x").map(Number); });
 

@@ -134,7 +134,9 @@ function camCard(c, profiles, bucket) {
     thumb.append(img);
     if (c.still_at) {
       const age = stillAge(c.still_at);
-      thumb.append(el("span", { class: "still-tag", title: "Where the still picture came from" },
+      // same grey "not live" dot as the wall's live indicator: this card shows a still, never video
+      thumb.append(el("span", { class: "still-tag", title: "Not live: a still picture. Where it came from" },
+        el("span", { class: "live-dot" }),
         (STILL_SOURCE_NAMES[c.still_source] || c.still_source || "still") + (age ? ` · ${age} ago` : "")));
     }
   } else thumb.classList.add("none");

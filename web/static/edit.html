@@ -34,6 +34,21 @@
       <div><label class="label" for="dbg">Background</label><input type="color" id="dbg"></div>
       <div><label class="label" for="dgap">Gap for auto layouts (px)</label><input type="number" id="dgap" min="0" max="200"></div>
     </div>
+    <div class="grid2">
+      <div><label class="label" for="dlive" title="A small badge on each camera: LIVE while the video moves, otherwise why not and how old the picture is">Live indicator</label>
+        <select id="dlive">
+          <option value="text">Dot + text</option>
+          <option value="dot">Dot only</option>
+          <option value="off">Off</option>
+        </select></div>
+      <div><label class="label" for="dlivecorner">Indicator corner</label>
+        <select id="dlivecorner">
+          <option value="bottom-right">Bottom right</option>
+          <option value="bottom-left">Bottom left</option>
+          <option value="top-right">Top right</option>
+          <option value="top-left">Top left</option>
+        </select></div>
+    </div>
   </section>
 
   <section>
@@ -105,6 +120,13 @@
       <div><label class="label">&nbsp;</label><label class="check" style="margin:6px 0 0"><input type="checkbox" id="tlarge"> Large in auto arrange</label></div>
     </div>
     <label class="check"><input type="checkbox" id="tlabel"> Show name label</label>
+    <div class="field"><label for="tlive">Live indicator</label>
+      <select id="tlive">
+        <option value="">As the profile</option>
+        <option value="text">Dot + text</option>
+        <option value="dot">Dot only</option>
+        <option value="off">Off</option>
+      </select></div>
     <div class="buttons" style="margin-bottom:6px">
       <button id="fitShape" title="Height from width at the camera's real shape">Fit to camera shape</button>
       <button id="fillW">Fill width</button>

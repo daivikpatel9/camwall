@@ -974,9 +974,28 @@ class DeviceRegistry:
 DEVICES = DeviceRegistry()
 
 
+LIVE_MODES = ("off", "dot", "text")              # per-tile live indicator (mirrors common.js)
+LIVE_CORNERS = ("top-left", "top-right", "bottom-left", "bottom-right")
+
+
 def new_layout(w=1280, h=800):
     return {"width": w, "height": h, "fit": "letterbox", "background": "#000000",
-            "idle_url": "", "default": "cameras", "gap": 0, "tiles": []}
+            "idle_url": "", "default": "cameras", "gap": 0,
+            "live_indicator": "text", "live_corner": "bottom-right", "tiles": []}
+
+
+def live_indicator_error(layout):
+    """Why a profile's live indicator settings are invalid, or None. Missing keys
+    (older profiles) mean the defaults; a tile's own live_indicator is optional."""
+    mode, corner = layout.get("live_indicator"), layout.get("live_corner")
+    if mode is not None and mode not in LIVE_MODES:
+        return "the live indicator (live_indicator) must be one of: " + ", ".join(LIVE_MODES)
+    if corner is not None and corner not in LIVE_CORNERS:
+        return "the live indicator corner (live_corner) must be one of: " + ", ".join(LIVE_CORNERS)
+    for t in layout.get("tiles") or []:
+        if isinstance(t, dict) and t.get("live_indicator") not in (None, "") + LIVE_MODES:
+            return "a camera's live indicator (live_indicator) must be empty or one of: " + ", ".join(LIVE_MODES)
+    return None
 
 
 def duplicate_display(src, new, width=None, height=None):
@@ -2142,6 +2161,9 @@ class Handler(BaseHTTPRequestHandler):
         idle = layout.get("idle_url")
         if idle not in (None, "") and not (isinstance(idle, str) and IDLE_URL.match(idle.strip())):
             return self.send_json({"error": "the idle page must be an http:// or https:// address"}, 400)
+        bad = live_indicator_error(layout)
+        if bad:
+            return self.send_json({"error": bad}, 400)
         write_json_atomic(path, layout)
         state(p[2]).bump_layout()
         idle = (idle or "").strip()
