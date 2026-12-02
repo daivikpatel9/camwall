@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="en" class="view">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>Camwall</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body class="view">
+<div id="root">
+<div id="canvas"></div>
+<div id="message"></div>
+<div id="waiting">
+  <div class="w-inner">
+    <div class="w-code" id="wCode">&middot;&middot;</div>
+    <div class="w-name" id="wName"></div>
+    <div class="w-size" id="wSize"></div>
+    <p class="w-text" id="wText">Assign a profile to this screen from the admin panel.</p>
+    <p class="w-warn" id="wWarn"></p>
+    <a class="w-admin" href="/admin">Admin panel</a>
+  </div>
+</div>
+</div>
+<!-- static element: kiosk "autoplay audio" settings only apply to <audio> present in the HTML -->
+<audio id="camwallAudio" preload="auto"></audio>
+<script src="/static/common.js"></script>
+<script src="/static/icons.js"></script>
+<script src="/static/player.js"></script>
+<script src="/static/layoutmath.js"></script>
+<script src="/static/demo.js"></script>
+<script src="/static/audio.js"></script>
+<script src="/static/view.js"></script>
+<script src="/static/device.js"></script>
+</body>
+</html>

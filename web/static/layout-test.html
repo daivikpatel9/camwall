@@ -1,0 +1,122 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Layout maths self-test</title>
+<style>
+  body { font: 14px/1.5 system-ui, sans-serif; background: #0f1215; color: #e8ecf0; padding: 24px; }
+  .pass { color: #3ccf91; } .fail { color: #ff6b6b; font-weight: 600; }
+  pre { font: 13px ui-monospace, Consolas, monospace; }
+</style>
+</head>
+<body>
+<h1>camwall layoutmath.js self-test</h1>
+<p id="summary">running…</p>
+<pre id="out"></pre>
+<script src="/static/layoutmath.js"></script>
+<script>
+"use strict";
+const L = LayoutMath;
+const out = document.getElementById("out");
+let pass = 0, fail = 0;
+function ok(cond, name, extra) {
+  if (cond) pass++; else fail++;
+  const line = document.createElement("div");
+  line.className = cond ? "pass" : "fail";
+  line.textContent = (cond ? "PASS " : "FAIL ") + name + (extra ? "  (" + extra + ")" : "");
+  out.appendChild(line);
+}
+const near = (a, b, eps) => Math.abs(a - b) <= (eps || 1e-6);
+const W169 = 16 / 9, W43 = 4 / 3, PORTRAIT = 9 / 16;
+
+// pictureRect
+let r = L.pictureRect("letterbox", 400, 400, W169);
+ok(near(r.w, 400) && near(r.h, 225) && near(r.y, 87.5) && near(r.x, 0), "letterbox centres a 16:9 picture in a square");
+r = L.pictureRect("letterbox", 400, 400, W169, 1, 0.5, 0);
+ok(near(r.y, 0), "letterbox fy=0 puts the bars at the bottom");
+r = L.pictureRect("cut", 400, 400, W169);
+ok(near(r.h, 400) && near(r.w, 400 * W169) && near(r.x, (400 - 400 * W169) / 2), "cut covers the tile");
+r = L.pictureRect("cut", 400, 400, W169, 2, 0, 0);
+ok(near(r.h, 800) && near(r.x, 0) && near(r.y, 0), "cut zoom 2 with focal point top-left");
+r = L.pictureRect("cut", 400, 400, W169, 9);
+ok(near(r.h, 1600), "zoom is clamped to 4");
+r = L.pictureRect("stretch", 300, 100, W169);
+ok(near(r.w, 300) && near(r.h, 100), "stretch fills");
+ok(near(L.cropFraction(400, 225, W169), 0), "no crop when tile matches picture");
+ok(near(L.cropFraction(400, 400, W169), 1 - 9 / 16), "square cut of 16:9 hides 43.75%");
+
+// unionArea
+ok(near(L.unionArea([{ x: 0, y: 0, w: 10, h: 10 }, { x: 5, y: 5, w: 10, h: 10 }]), 175), "union of two overlapping squares");
+ok(near(L.unionArea([{ x: 0, y: 0, w: 10, h: 10 }, { x: 0, y: 0, w: 10, h: 10 }]), 100), "identical rects counted once");
+ok(near(L.unionArea([{ x: 0, y: 0, w: 10, h: 10 }, { x: 20, y: 0, w: 5, h: 2 }]), 110), "disjoint rects add up");
+ok(near(L.unionArea([]), 0), "empty union");
+
+// coverage
+const id = { sx: 1, sy: 1, tx: 0, ty: 0 };
+const grid = [
+  { camera: "a", x: 0, y: 0, w: 960, h: 540, fit: "letterbox" }, { camera: "b", x: 960, y: 0, w: 960, h: 540, fit: "letterbox" },
+  { camera: "c", x: 0, y: 540, w: 960, h: 540, fit: "letterbox" }, { camera: "d", x: 960, y: 540, w: 960, h: 540, fit: "letterbox" },
+];
+ok(near(L.coverage(grid, () => W169, 1920, 1080, id), 1), "2x2 of 16:9 on 1080p covers 100%");
+ok(near(L.coverage(grid, () => W43, 1920, 1080, id), 0.75), "2x2 of 4:3 letterboxed covers 75%", L.coverage(grid, () => W43, 1920, 1080, id));
+ok(near(L.coverage([{ camera: "a", x: 0, y: 0, w: 1920, h: 1080, fit: "letterbox" }, { camera: "b", x: 0, y: 0, w: 1920, h: 1080, fit: "letterbox" }], () => W169, 1920, 1080, id), 1), "overlapping tiles counted once");
+// A full-screen 4:3 tile on top hides a 16:9 tile below it, also behind its own (opaque) letterbox bars.
+ok(near(L.coverage([{ camera: "w", x: 0, y: 0, w: 1920, h: 1080, fit: "cut" }, { camera: "f", x: 0, y: 0, w: 1920, h: 1080, fit: "letterbox" }],
+  (c) => (c === "w" ? W169 : W43), 1920, 1080, id), 0.75), "a tile on top hides the pictures below it",
+  L.coverage([{ camera: "w", x: 0, y: 0, w: 1920, h: 1080, fit: "cut" }, { camera: "f", x: 0, y: 0, w: 1920, h: 1080, fit: "letterbox" }], (c) => (c === "w" ? W169 : W43), 1920, 1080, id));
+ok(near(L.coverage([{ camera: "a", x: 0, y: 0, w: 1280, h: 720, fit: "letterbox" }], () => W169, 1280, 800, { sx: 1, sy: 1, tx: 0, ty: 40 }), 0.9), "canvas letterboxed into a 16:10 screen covers 90%");
+
+// packers
+let p = L.packRows([W169, W169], [0, 1], [2], 1920, 1080, 0);
+ok(near(p.rects[0].w + p.rects[1].w, 1920) && near(p.rects[0].h, 540), "two 16:9 in one row fill the width");
+p = L.packCols([W169, W169], [0, 1], [2], 1920, 1080, 0);
+ok(near(p.rects[0].h + p.rects[1].h, 1080) && near(p.rects[0].x, (1920 - 960) / 2), "two 16:9 in one column, centred");
+p = L.packRows([W169, W169], [0, 1], [2], 1920, 1080, 20);
+ok(near(p.rects[1].x - (p.rects[0].x + p.rects[0].w), 20), "gap respected between items");
+ok(L.compositions(4).length === 8 && L.permutations(4).length === 24, "8 compositions and 24 orders of 4");
+
+let best = L.autoArrange([W169, W169, W169, W169], 1920, 1080);
+ok(best && best.coverage > 0.999, "auto arrange 4 x 16:9 on 1080p covers the screen", best && best.coverage.toFixed(4));
+best = L.autoArrange([W169, W43, PORTRAIT], 1920, 1080);
+ok(best && best.coverage > 0.8, "auto arrange mixed shapes covers > 80%", best && best.coverage.toFixed(4));
+const rs = best.rects;
+let overl = false;
+for (let i = 0; i < rs.length; i++) for (let j = i + 1; j < rs.length; j++) {
+  const a = rs[i], b = rs[j];
+  if (a.x < b.x + b.w - 1e-6 && b.x < a.x + a.w - 1e-6 && a.y < b.y + b.h - 1e-6 && b.y < a.y + a.h - 1e-6) overl = true;
+}
+ok(!overl, "auto arrange never overlaps");
+ok(rs.every((q, i) => near(q.w / q.h, [W169, W43, PORTRAIT][i], 1e-6)), "auto arrange keeps every aspect ratio");
+ok(rs.every((q) => q.x >= -1e-6 && q.y >= -1e-6 && q.x + q.w <= 1920 + 1e-6 && q.y + q.h <= 1080 + 1e-6), "auto arrange stays on screen");
+
+best = L.autoArrange([W169, W169, W169, W169, W169], 1920, 1080, { large: 2 });
+const areas = best.rects.map((q) => q.w * q.h);
+ok(areas[2] >= Math.max.apply(null, areas) - 1e-6, "marked large camera gets the biggest tile");
+
+best = L.autoArrange([W169, PORTRAIT, PORTRAIT], 1080, 1920);
+ok(best.coverage > 0.6, "portrait screen with mixed cameras", best.coverage.toFixed(4));
+
+const big = L.autoArrange([W169, W169, W43, W43, PORTRAIT, W169, W169, W43, W169, W169], 1920, 1080);
+ok(big && big.rects.length === 10, "10 cameras use the greedy orders and still produce a layout", big && big.coverage.toFixed(4));
+
+best = L.autoArrange([W169, W43, PORTRAIT], 1920, 1080, { gap: 8 });
+const fill = L.fillCompletely(best, [W169, W43, PORTRAIT], 1920, 1080, 8);
+const filled = L.unionArea(fill.rects) + 0;
+const gapArea = 1920 * 1080 - filled;
+ok(fill.rects.length === 3 && gapArea < 1920 * 8 * 4 + 1, "fill completely leaves only the gaps", "uncovered " + gapArea.toFixed(0));
+ok(fill.crops.every((c) => c >= -1e-9 && c < 0.6), "fill completely reports crops", fill.crops.map((c) => (c * 100).toFixed(1) + "%").join(", "));
+const f0 = L.fillCompletely(L.autoArrange([W169, W169, W169, W169], 1920, 1080), [W169, W169, W169, W169], 1920, 1080, 0);
+ok(f0.crops.every((c) => near(c, 0, 1e-6)), "fill completely of a perfect fit crops nothing");
+
+// hint size
+let hs = L.hintSize({ fit: "cut", w: 400, h: 225, zoom: 2 }, W169, 1, 1, 1);
+ok(hs.w === 800 && hs.h === 450, "zoom 2 doubles the hinted size");
+hs = L.hintSize({ fit: "cut", w: 400, h: 225, zoom: 4 }, W169, 2, 2, 2, 1280, 720);
+ok(hs.w === 1280 && hs.h === 720, "hint capped at the camera's real resolution");
+
+document.getElementById("summary").innerHTML =
+  `<span class="${fail ? "fail" : "pass"}">${pass} passed, ${fail} failed</span>`;
+document.title = (fail ? "FAIL " : "PASS ") + pass + "/" + (pass + fail);
+</script>
+</body>
+</html>

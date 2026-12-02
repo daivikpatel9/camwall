@@ -1,0 +1,91 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Connect to camwall",
+        "description": "Enter the address of your camwall server.",
+        "data": {
+          "host": "Host",
+          "port": "Port",
+          "access_key": "Access key"
+        },
+        "data_description": {
+          "host": "Hostname or IP address of the camwall server, for example 192.168.1.20.",
+          "port": "The port camwall's web page uses (default 8080).",
+          "access_key": "Only needed if \"Require a key for HTTP triggers\" is on in camwall's admin panel."
+        }
+      },
+      "reconfigure": {
+        "title": "Change camwall connection",
+        "data": {
+          "host": "Host",
+          "port": "Port",
+          "access_key": "Access key"
+        },
+        "data_description": {
+          "host": "Hostname or IP address of the camwall server.",
+          "port": "The port camwall's web page uses (default 8080).",
+          "access_key": "Leave empty if camwall does not require a key."
+        }
+      },
+      "reauth_confirm": {
+        "title": "camwall access key",
+        "description": "camwall at {host} rejected the access key. Enter the key from camwall's admin panel, or leave it empty if the key requirement was turned off.",
+        "data": {
+          "access_key": "Access key"
+        }
+      }
+    },
+    "error": {
+      "cannot_connect": "Cannot connect to camwall. Check the host and port, and that camwall is running.",
+      "invalid_auth": "camwall rejected the access key.",
+      "unknown": "Unexpected error, see the Home Assistant log."
+    },
+    "abort": {
+      "already_configured": "This camwall server is already set up.",
+      "reauth_successful": "The access key was updated.",
+      "reconfigure_successful": "The camwall connection was updated.",
+      "unique_id_mismatch": "That address belongs to a different camwall server. Add it as a new integration instead."
+    }
+  },
+  "entity": {
+    "media_player": {
+      "screen": {
+        "state_attributes": {
+          "audio_blocked": {
+            "name": "Audio blocked"
+          },
+          "camwall_kind": {
+            "name": "camwall player type"
+          }
+        }
+      }
+    }
+  },
+  "exceptions": {
+    "cannot_connect": {
+      "message": "Cannot connect to camwall: {error}"
+    },
+    "invalid_auth": {
+      "message": "camwall rejected the access key."
+    },
+    "command_failed": {
+      "message": "camwall refused the command: {error}"
+    },
+    "unsupported_media": {
+      "message": "camwall cannot play {media_id}: it is not an http(s) URL, a media source item or a camwall sound."
+    },
+    "play_offline": {
+      "message": "Nothing played: wall screen {name} is offline (its camwall page is not open)."
+    },
+    "play_blocked": {
+      "message": "Wall screen {name} received the sound but its browser blocked it (autoplay rule). Tap the screen once, or allow autoplay in the kiosk browser: Fully Kiosk Browser > Web Content Settings > Autoplay Audio, or start Chrome with --autoplay-policy=no-user-gesture-required."
+    }
+  },
+  "issues": {
+    "audio_blocked": {
+      "title": "Wall screen {name} cannot play sound yet",
+      "description": "The browser on wall screen **{name}** refused to play sound because nobody has touched the page since it loaded (browser autoplay rule). Tap the screen once and sound works until the page is reloaded.\n\nTo fix it permanently, allow autoplay in the kiosk browser: in Fully Kiosk Browser turn on *Web Content Settings > Autoplay Audio* (and *Autoplay Videos*); for Chrome in kiosk mode start it with `--autoplay-policy=no-user-gesture-required`.\n\nThis message goes away the next time the screen plays sound."
+    }
+  }
+}

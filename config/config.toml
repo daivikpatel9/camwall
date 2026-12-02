@@ -1,0 +1,18 @@
+# camwall: only the admin login lives here. Everything else is set in the
+# admin panel (http://<server>:8080/admin) and saved in ./data/settings.json:
+# cameras and Ring on its Cameras page; Home Assistant (MQTT), HTTP triggers
+# and video quality on its Settings page.
+# After editing this file: docker compose restart
+
+[admin]
+username = "admin"
+# While this is empty or "change-me", the admin pages are open to anyone on
+# your network (they show a warning).
+password = "change-me"
+
+# Optional; these are the defaults:
+# [server]
+# web_port = 8080
+# signalling_port = 8443
+# hint_port = 8445
+# signalling_url = "wss://camwall.example.lan/signalling"   # only behind an HTTPS reverse proxy

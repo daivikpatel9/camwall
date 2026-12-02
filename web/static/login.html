@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Camwall sign in</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body class="admin login-page">
+<main class="login-box">
+  <div class="brand login-brand"><svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+    stroke-linejoin="round"><rect x="2" y="4" width="9" height="7" rx="1"/><rect x="13" y="4" width="9" height="7" rx="1"/>
+    <rect x="2" y="13" width="9" height="7" rx="1"/><rect x="13" y="13" width="9" height="7" rx="1"/></svg><span>Camwall</span></div>
+  <form id="form" class="panel">
+    <h1>Sign in</h1>
+    <div class="field"><label for="u">Username</label><input type="text" id="u" autocomplete="username" required></div>
+    <div class="field"><label for="p">Password</label><input type="password" id="p" autocomplete="current-password" required></div>
+    <button class="primary" id="go">Sign in</button>
+    <p class="error" id="err"></p>
+  </form>
+  <a class="btn ghost display-link" href="/device">Use this screen as a display</a>
+  <p class="hint">Wall screens need no login: open <code>/device</code> on the screen, or a profile's permanent link.</p>
+</main>
+<script>
+(function () {
+  var next = (location.search.match(/[?&]next=([^&]*)/) || [])[1];
+  next = next ? decodeURIComponent(next) : "/admin";
+  // same-site paths only ("//host" and "/\host" both leave the site)
+  if (next.charAt(0) !== "/" || next.charAt(1) === "/" || next.charAt(1) === "\\") next = "/admin";
+  // A wall screen whose cookie was wiped opens the bare address and lands
+  // here: if its local storage still knows it, go to /device (as index.html does).
+  if (next === "/") {
+    try {
+      var id = window.localStorage.getItem("camwall_device");
+      if (id) {
+        var x = new XMLHttpRequest();
+        x.open("GET", "/api/devices/" + encodeURIComponent(id));
+        x.onload = function () { if (x.status === 200) location.replace("/device"); };
+        x.send();
+      }
+    } catch (e) { /* storage disabled */ }
+  }
+  fetch("/api/auth", { cache: "no-store" }).then(function (r) { return r.json(); }).then(function (a) {
+    if (a.admin) location.replace(next);
+  }, function () {});
+  document.getElementById("form").onsubmit = function (e) {
+    e.preventDefault();
+    var btn = document.getElementById("go"), err = document.getElementById("err");
+    btn.disabled = true;
+    err.textContent = "";
+    fetch("/api/login", {
+      method: "POST", headers: { "Content-Type": "application/json" }, cache: "no-store",
+      body: JSON.stringify({ username: document.getElementById("u").value, password: document.getElementById("p").value }),
+    }).then(function (r) {
+      document.getElementById("p").value = "";
+      if (r.ok) { location.replace(next); return; }
+      return r.json().then(function (j) { err.textContent = j.error || "Sign-in failed"; });
+    }, function () { err.textContent = "Camwall is not reachable"; }).then(function () { btn.disabled = false; });
+  };
+  document.getElementById("u").focus();
+})();
+</script>
+</body>
+</html>

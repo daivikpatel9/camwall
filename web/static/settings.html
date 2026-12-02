@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Camwall settings</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body class="admin">
+<main class="page stack">
+  <div id="applied"></div>
+  <p class="hint"><a href="/admin?setup=1">Setup guide</a> · the “Get started” checklist on the home page</p>
+
+  <section class="section panel" id="mqtt">
+    <div class="section-head"><h2>Home Assistant</h2><span class="spacer"></span><span class="hint" id="mqttStatus"></span></div>
+    <label class="switch"><input type="checkbox" id="mEnabled" data-path="mqtt.enabled">
+      <span>Connect to an MQTT broker<small>Screens, profiles, popups and sounds appear in Home Assistant through MQTT discovery.</small></span></label>
+    <div class="form-grid">
+      <div class="field"><label for="mHost">Broker host</label><input type="text" id="mHost" data-path="mqtt.host" placeholder="homeassistant.local"></div>
+      <div class="field"><label for="mPort">Port</label><input type="number" id="mPort" data-path="mqtt.port" min="1" max="65535"></div>
+      <div class="field"><label for="mUser">Username</label><input type="text" id="mUser" data-path="mqtt.username" autocomplete="off"></div>
+      <div class="field"><label for="mPass">Password</label><input type="password" id="mPass" data-path="mqtt.password" autocomplete="new-password"></div>
+    </div>
+    <details class="advanced"><summary>Topics</summary>
+      <div class="form-grid">
+        <div class="field"><label for="mDisc">Discovery prefix</label><input type="text" id="mDisc" data-path="mqtt.discovery_prefix"></div>
+        <div class="field"><label for="mBase">Base topic</label><input type="text" id="mBase" data-path="mqtt.base_topic"></div>
+      </div>
+    </details>
+    <div class="row"><button class="primary" id="mSave">Save</button><button id="mTest">Save and test connection</button>
+      <span class="hint" id="mMsg"></span></div>
+  </section>
+
+  <section class="section panel" id="access">
+    <div class="section-head"><h2>HTTP triggers</h2></div>
+    <label class="switch"><input type="checkbox" id="kReq">
+      <span>Require a key for HTTP triggers<small>Show/popup/audio trigger URLs then need <code>?key=…</code> or an
+        <code>X-Camwall-Key</code> header. Wall screens are not affected.</small></span></label>
+    <div class="row" id="kRow"><input type="text" id="kVal" readonly class="grow"><button id="kCopy">Copy</button>
+      <button class="ghost" id="kNew">New key</button></div>
+    <p class="hint" id="kExample"></p>
+  </section>
+
+  <section class="section panel" id="video">
+    <div class="section-head"><h2>Video quality</h2></div>
+    <div class="field"><label for="qSlider">Picture quality</label>
+      <div class="row"><span class="hint">Data saver</span><input type="range" id="qSlider" min="0" max="2" step="1" class="grow">
+        <span class="hint">Sharp</span></div>
+      <p class="hint" id="qText"></p></div>
+    <details class="advanced"><summary>Advanced</summary>
+      <div class="form-grid">
+        <div class="field"><label for="eMode">Encoder</label>
+          <select id="eMode" data-path="encoder.mode"><option value="va">Hardware (VA-API)</option><option value="software">Software</option></select></div>
+        <div class="field"><label for="eElement">Encoder element override</label><input type="text" id="eElement" data-path="encoder.element" placeholder="automatic"></div>
+        <div class="field"><label for="eBpp">Bits per pixel</label><input type="number" id="eBpp" data-path="encoder.bits_per_pixel" step="0.005" min="0.01" max="0.5"></div>
+        <div class="field"><label for="eMinH">Minimum height (px)</label><input type="number" id="eMinH" data-path="encoder.min_height"></div>
+        <div class="field"><label for="eMinFps">Minimum frame rate</label><input type="number" id="eMinFps" data-path="encoder.min_fps"></div>
+        <div class="field"><label for="eMinB">Minimum bitrate (kbit/s)</label><input type="number" id="eMinB" data-path="encoder.min_bitrate"></div>
+        <div class="field"><label for="eStartB">Start bitrate (kbit/s)</label><input type="number" id="eStartB" data-path="encoder.start_bitrate"></div>
+        <div class="field"><label for="eMaxB">Maximum bitrate (kbit/s)</label><input type="number" id="eMaxB" data-path="encoder.max_bitrate"></div>
+      </div>
+      <label class="switch"><input type="checkbox" id="eSmooth" data-path="encoder.smooth_mitigation">
+        <span>Smooth resolution curve<small>Lower the picture size gradually when bandwidth drops, instead of in big steps. Turn off only if pictures freeze.</small></span></label>
+      <label class="switch"><input type="checkbox" id="eVaMem" data-path="encoder.va_memory">
+        <span>GPU memory hand-over<small>Keep decoded frames in GPU memory (faster on most Intel/AMD GPUs). Turn off if hardware encoding shows corrupted pictures.</small></span></label>
+    </details>
+    <div class="row"><button class="primary" id="eSave">Save</button><span class="hint" id="eMsg"></span></div>
+  </section>
+</main>
+<script src="/static/common.js"></script>
+<script src="/static/admin.js"></script>
+<script src="/static/settings.js"></script>
+</body>
+</html>

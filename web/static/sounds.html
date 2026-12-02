@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Camwall sounds</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body class="admin">
+<main class="page">
+  <section class="section">
+    <div class="section-head"><h2>Sounds</h2><span class="spacer"></span>
+      <label class="btn primary" for="file">Upload sound</label>
+      <input type="file" id="file" accept=".mp3,.wav,.ogg,.m4a,.aac,audio/*" hidden></div>
+    <p class="hint" style="margin-bottom:16px">MP3, WAV, OGG or M4A/AAC up to 10 MB. Home Assistant can play these on any
+      screen (MQTT “play sound”, or <code>POST /api/audio/players/&lt;player&gt;/play {"sound": "…"}</code>), and popups can ring one.</p>
+    <p class="error" id="upErr"></p>
+    <div class="popup-list" id="list"></div>
+  </section>
+
+  <section class="section">
+    <div class="section-head"><h2>Screens</h2><span class="spacer"></span><span class="hint">audio players</span></div>
+    <div class="popup-list" id="players"></div>
+  </section>
+</main>
+<audio id="preview" preload="none"></audio>
+<script src="/static/common.js"></script>
+<script src="/static/admin.js"></script>
+<script src="/static/sounds.js"></script>
+</body>
+</html>

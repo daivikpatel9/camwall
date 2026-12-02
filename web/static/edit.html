@@ -1,0 +1,158 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Edit profile</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body class="admin edit">
+<aside id="side">
+  <section>
+    <h2>Screen</h2>
+    <div class="detected" id="detected"></div>
+    <div class="notice" id="mismatch" hidden></div>
+    <div class="field">
+      <label for="preset">Size preset</label>
+      <select id="preset">
+        <option value="">Custom</option>
+        <option>1920x1080</option><option>1280x800</option><option>1280x720</option>
+        <option>1024x600</option><option>1920x1200</option><option>2560x1440</option>
+        <option>800x1280</option><option>1080x1920</option>
+      </select>
+    </div>
+    <div class="grid2">
+      <div><label class="label" for="dw">Width (px)</label><input type="number" id="dw" min="100" max="7680"></div>
+      <div><label class="label" for="dh">Height (px)</label><input type="number" id="dh" min="100" max="4320"></div>
+      <div><label class="label" for="dfit">If the screen differs</label>
+        <select id="dfit">
+          <option value="letterbox">Letterbox</option>
+          <option value="stretch">Stretch</option>
+          <option value="cut">Cut (crop)</option>
+        </select></div>
+      <div><label class="label" for="dbg">Background</label><input type="color" id="dbg"></div>
+      <div><label class="label" for="dgap">Gap for auto layouts (px)</label><input type="number" id="dgap" min="0" max="200"></div>
+    </div>
+  </section>
+
+  <section>
+    <h2>Idle</h2>
+    <div class="field">
+      <label for="didle">Idle page URL</label>
+      <div class="row"><input type="text" id="didle" class="grow" placeholder="http://server:3000" spellcheck="false">
+        <button type="button" id="idleCheck" title="Can the wall show this page?">Check</button></div>
+      <p class="hint">Shown when the screen is idle, e.g. your Immich Kiosk address.</p>
+      <p class="idle-check" id="idleResult" hidden></p>
+    </div>
+    <div class="field">
+      <label for="ddefault">When not switched, show</label>
+      <select id="ddefault">
+        <option value="cameras">Cameras</option>
+        <option value="idle">Idle page</option>
+      </select>
+    </div>
+  </section>
+
+  <section>
+    <h2>Cameras</h2>
+    <ul id="tileList"></ul>
+    <div class="row" style="margin-bottom:12px">
+      <select id="addCam" class="grow"></select>
+      <button id="add">Add</button>
+    </div>
+    <label class="label">Arrange</label>
+    <div class="buttons" style="margin-bottom:6px">
+      <button id="lAuto" title="Keep every picture's real shape, cover as much of the screen as possible">Auto arrange</button>
+      <button id="lAutoFill" title="Auto arrange, then stretch to the whole screen, cropping each picture as little as possible">Auto, fill completely</button>
+    </div>
+    <div class="buttons">
+      <button id="lFill" title="Selected (or first) camera fills the screen">Fill screen</button>
+      <button id="lGrid" title="First four cameras in a 2 × 2 grid">2 × 2 grid</button>
+      <button id="lSide" title="One large camera with the others in a side column">1 large + side</button>
+    </div>
+  </section>
+
+  <section id="tileProps" hidden>
+    <h2>Selected camera</h2>
+    <div class="field"><label for="tcam">Camera</label><select id="tcam"></select></div>
+    <div class="grid2">
+      <div><label class="label" for="tx">Left (x)</label><input type="number" id="tx"></div>
+      <div><label class="label" for="ty">Top (y)</label><input type="number" id="ty"></div>
+      <div><label class="label" for="tw">Width</label><input type="number" id="tw" min="20"></div>
+      <div><label class="label" for="th">Height</label><input type="number" id="th" min="20"></div>
+    </div>
+    <div class="field"><label>Video scaling</label>
+      <div class="row">
+        <div class="seg" id="tfit">
+          <button type="button" data-fit="letterbox" title="Whole picture, bars">Letterbox</button>
+          <button type="button" data-fit="stretch" title="Fill, distort">Stretch</button>
+          <button type="button" data-fit="cut" title="Fill, crop edges">Cut</button>
+        </div>
+      </div>
+    </div>
+    <div class="field" id="pictureBox">
+      <div class="row" style="margin-bottom:8px">
+        <button type="button" id="tadjust" title="Drag the picture inside the tile; scroll to zoom (cut)">Adjust picture</button>
+        <button type="button" id="treset" class="ghost">Reset</button>
+        <span class="hint" id="tcrop"></span>
+      </div>
+      <div class="row" id="tzoomRow"><label class="label" for="tzoom" style="margin:0">Zoom</label>
+        <input type="range" id="tzoom" min="1" max="4" step="0.05" class="grow"><span class="hint" id="tzoomVal"></span></div>
+    </div>
+    <div class="grid2">
+      <div><label class="label" for="tradius">Rounded corners (px)</label><input type="number" id="tradius" min="0" max="200"></div>
+      <div><label class="label">&nbsp;</label><label class="check" style="margin:6px 0 0"><input type="checkbox" id="tlarge"> Large in auto arrange</label></div>
+    </div>
+    <label class="check"><input type="checkbox" id="tlabel"> Show name label</label>
+    <div class="buttons" style="margin-bottom:6px">
+      <button id="fitShape" title="Height from width at the camera's real shape">Fit to camera shape</button>
+      <button id="fillW">Fill width</button>
+      <button id="fillH">Fill height</button>
+    </div>
+    <div class="buttons">
+      <button id="front">To front</button>
+      <button id="back">To back</button>
+      <button id="dup">Duplicate</button>
+      <button id="del" class="ghost danger">Remove</button>
+    </div>
+  </section>
+
+  <section>
+    <h2>Editing</h2>
+    <div class="grid2">
+      <div><label class="label" for="snap">Grid (px, 0 = off)</label><input type="number" id="snap" min="0" max="200" value="10"></div>
+    </div>
+    <p class="hint">Drag to move, drag a corner to resize; edges snap to the screen and to other
+      cameras. Corners keep the picture's shape for letterboxed tiles that match their camera; hold
+      Shift to resize freely. Arrow keys nudge 1 px (Shift: 10). Delete removes. Ctrl+Z / Ctrl+Shift+Z undo / redo,
+      Ctrl+S saves.</p>
+  </section>
+</aside>
+<main id="stage">
+  <div class="stagebar">
+    <label>Screen <select id="frameSel"></select></label>
+    <span class="hint" id="videoMode"></span>
+    <span class="hint" id="coverage" title="Share of the screen showing actual picture (letterbox bars and empty space excluded)"></span>
+    <span class="spacer"></span>
+    <div class="seg">
+      <button type="button" id="tPreview" title="Hide outlines and handles: exactly what the screen shows">Preview</button>
+      <button type="button" id="tIdle" title="Show the idle page over the cameras">Idle page</button>
+      <button type="button" id="tPopups" title="Show popups that are on (or that target this profile)">Popups</button>
+    </div>
+  </div>
+  <div id="stageArea">
+    <div id="frame">
+      <div id="editCanvas"></div>
+      <div id="framePopups" hidden></div>
+    </div>
+  </div>
+</main>
+<script src="/static/common.js"></script>
+<script src="/static/icons.js"></script>
+<script src="/static/player.js"></script>
+<script src="/static/layoutmath.js"></script>
+<script src="/static/demo.js"></script>
+<script src="/static/admin.js"></script>
+<script src="/static/edit.js"></script>
+</body>
+</html>

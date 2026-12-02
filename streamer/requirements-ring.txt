@@ -1,0 +1,7 @@
+# Direct Ring sign-in ([ring] direct = true). Installed into /opt/venv by the
+# Dockerfile; its compiled dependencies (aiohttp, cryptography, protobuf,
+# websockets) come from Alpine packages, so pip only adds pure-Python wheels:
+# ring-doorbell, firebase-messaging, http-ece, asyncclick, aiofiles, pytz,
+# async-timeout, typing-extensions.
+# 0.9.14 (2026-02-28) is the version whose API ringdirect.py was written against.
+ring-doorbell==0.9.14

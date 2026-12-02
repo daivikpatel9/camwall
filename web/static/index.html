@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Camwall</title>
+<script>
+// Runs on wall screens too, so plain ES5. A browser registered as a device
+// (id in localStorage, cookie lost) that opens the bare server address goes
+// to /device. The server already redirects when the cookie is present.
+(function () {
+  if (location.pathname !== "/") return;
+  try {
+    var id = window.localStorage.getItem("camwall_device");
+    if (!id) return;
+    var x = new XMLHttpRequest();
+    x.open("GET", "/api/devices/" + encodeURIComponent(id));
+    x.onload = function () { if (x.status === 200) location.replace("/device"); };
+    x.send();
+  } catch (e) { /* storage disabled: stay on the admin panel */ }
+})();
+</script>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body class="admin">
+<main class="page">
+  <section class="section setup" id="setup" hidden></section>
+
+  <section class="section" id="devicesSection">
+    <div class="section-head">
+      <h2>Devices</h2>
+      <span class="spacer"></span>
+      <a class="btn" href="/device" title="Open on the wall screen itself">Use this screen as a display</a>
+    </div>
+    <div class="devices" id="devices"></div>
+  </section>
+
+  <section class="section" id="profilesSection">
+    <div class="section-head">
+      <h2>Profiles</h2>
+      <span class="spacer"></span>
+    </div>
+    <div class="profiles" id="profiles"></div>
+    <form class="newprofile" id="create">
+      <input type="text" id="newName" placeholder="New profile name, e.g. kitchen" pattern="[a-z0-9][a-z0-9_\-]{0,39}"
+             title="lowercase letters, digits, - and _" required>
+      <button class="primary">Create profile</button>
+    </form>
+    <p class="error" id="createError"></p>
+  </section>
+</main>
+<script src="/static/common.js"></script>
+<script src="/static/admin.js"></script>
+<script src="/static/index.js"></script>
+</body>
+</html>

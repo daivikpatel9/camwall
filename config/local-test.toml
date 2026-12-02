@@ -1,0 +1,32 @@
+# Local test config: dashboard only, no streaming service, no MQTT.
+# Camera URLs are placeholders; video in this mode is the built-in test pattern.
+
+[server]
+web_port = 8080
+signalling_port = 8443
+hint_port = 8445
+
+[[camera]]
+id = "driveway"
+name = "Driveway"
+url = "rtsp://example.invalid/driveway"
+
+[[camera]]
+id = "front_door"
+name = "Front door"
+url = "rtsp://example.invalid/front_door"
+
+[[camera]]
+id = "backyard"
+name = "Backyard"
+url = "rtsp://example.invalid/backyard"
+
+[[camera]]
+id = "garage"
+name = "Garage"
+url = "rtsp://example.invalid/garage"
+
+[[camera]]
+id = "side_gate"
+name = "Side gate"
+url = "rtsp://example.invalid/side_gate"

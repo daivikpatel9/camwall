@@ -1,0 +1,16 @@
+# Runtime data: settings, camera/MQTT/Ring secrets, layouts, devices, sounds.
+data/
+
+# Python
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+.venv/
+venv/
+
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

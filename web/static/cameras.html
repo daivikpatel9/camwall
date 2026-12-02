@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Camwall cameras</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body class="admin">
+<main class="page">
+  <section class="section">
+    <div class="section-head"><h2>Cameras</h2><span class="spacer"></span>
+      <button class="primary" id="addCam">Add camera</button></div>
+    <div class="panel" id="camForm" hidden>
+      <div class="section-head"><h3 id="cfTitle">Add camera</h3></div>
+      <div class="form-grid">
+        <div class="field"><label for="cfName">Name</label><input type="text" id="cfName" data-path="cam.name" maxlength="60" placeholder="Driveway"></div>
+        <div class="field"><label for="cfId">ID (used by profiles and Home Assistant; fixed once saved)</label>
+          <input type="text" id="cfId" data-path="cam.id" maxlength="40" placeholder="driveway"></div>
+        <div class="field wide"><label>Address</label>
+          <div class="tabs" id="cfTabs"><button type="button" data-tab="fields" class="on">Host and path</button><button type="button" data-tab="url">Full URL</button></div>
+          <div id="cfUrlBox" hidden><input type="text" id="cfUrl" data-path="cam.url" spellcheck="false" style="width:100%"
+            placeholder="rtsp://user:password@192.168.1.50:554/h264Preview_01_main"></div>
+          <div id="cfFieldsBox" class="form-grid">
+            <div class="field"><label for="cfHost">Host or IP</label><input type="text" id="cfHost" placeholder="192.168.1.50"></div>
+            <div class="field"><label for="cfPort">Port</label><input type="number" id="cfPort" placeholder="554" min="1" max="65535"></div>
+            <div class="field"><label for="cfPreset">Stream path</label>
+              <select id="cfPreset"><option value="h264Preview_01_main">Reolink, main stream, H.264</option>
+                <option value="h265Preview_01_main">Reolink, main stream, H.265</option><option value="">Custom</option></select></div>
+            <div class="field"><label for="cfPath">Path</label><input type="text" id="cfPath" spellcheck="false" placeholder="/h264Preview_01_main"></div>
+            <div class="field"><label for="cfUser">Username</label><input type="text" id="cfUser" autocomplete="off"></div>
+            <div class="field"><label for="cfPass">Password</label><input type="password" id="cfPass" autocomplete="new-password"></div>
+          </div>
+        </div>
+        <div class="field"><label for="cfCodec">Codec</label>
+          <select id="cfCodec" data-path="cam.codec"><option value="auto">Automatic</option><option value="h264">H.264</option><option value="h265">H.265</option></select></div>
+        <div class="field"><label for="cfMaxB">Max bitrate (kbit/s, optional)</label><input type="number" id="cfMaxB" data-path="cam.max_bitrate" min="50"></div>
+      </div>
+      <label class="switch"><input type="checkbox" id="cfOnDemand" data-path="cam.on_demand">
+        <span>Only stream while watched<small>The camera connection is closed when no screen shows it (saves the camera and Wi-Fi).</small></span></label>
+      <div class="row"><button class="primary" id="cfSave">Save camera</button><button id="cfTest">Test</button>
+        <button class="ghost" id="cfCancel">Cancel</button><span class="probe" id="cfMsg"></span></div>
+    </div>
+    <div class="cams" id="cams" style="margin-top:16px"></div>
+  </section>
+
+  <section class="section">
+    <div class="section-head"><h2>Ring</h2></div>
+    <div class="panel ring" id="ring">
+      <div id="ringSettings">
+        <label class="switch"><input type="checkbox" id="rMqtt" data-path="ring.mqtt">
+          <span>Discover Ring cameras from ring-mqtt<small>Uses the Home Assistant MQTT broker above (Settings) and ring-mqtt's RTSP streams.</small></span></label>
+        <label class="switch"><input type="checkbox" id="rDirect" data-path="ring.direct">
+          <span>Built-in Ring sign-in<small>Camwall signs in to Ring itself, no ring-mqtt needed.</small></span></label>
+        <details class="advanced"><summary>ring-mqtt video address</summary>
+          <div class="form-grid">
+            <div class="field"><label for="rHost">Video host override</label><input type="text" id="rHost" data-path="ring.rtsp_host" placeholder="same as the broker"></div>
+            <div class="field"><label for="rPort">Port</label><input type="number" id="rPort" data-path="ring.rtsp_port" placeholder="8554"></div>
+          </div></details>
+        <div class="row"><button id="rSave">Save Ring settings</button><span class="hint" id="rMsg"></span></div>
+      </div>
+      <p class="hint" id="ringMqtt">Checking the streamer…</p>
+      <div id="ringDirect"></div>
+    </div>
+  </section>
+</main>
+<script src="/static/common.js"></script>
+<script src="/static/admin.js"></script>
+<script src="/static/cameras.js"></script>
+<script src="/static/camera-form.js"></script>
+</body>
+</html>

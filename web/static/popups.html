@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Camwall popups</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body class="admin">
+<main class="page">
+  <section class="section">
+    <div class="section-head">
+      <h2>Popups</h2>
+      <span class="spacer"></span>
+      <button type="button" id="pnew">New popup</button>
+    </div>
+    <p class="hint" style="margin-bottom:16px">Icons Home Assistant can turn on and off over the cameras and the idle page,
+      e.g. “garage open”. Each popup is a switch in Home Assistant (MQTT), or use
+      <code>/api/popups/&lt;id&gt;/on</code>.</p>
+    <div class="popup-list" id="list"></div>
+  </section>
+
+  <section class="section panel">
+    <div class="section-head"><h3 id="formTitle">New popup</h3></div>
+    <form id="form">
+      <div class="form-grid">
+        <div class="field"><label for="pid">ID (used by Home Assistant; cannot change later)</label>
+          <input type="text" id="pid" pattern="[a-z0-9][a-z0-9_\-]{0,39}" placeholder="garage_open" required></div>
+        <div class="field"><label for="pname">Name</label><input type="text" id="pname" maxlength="60" placeholder="Garage open"></div>
+        <div class="field"><label for="picon">Icon</label><select id="picon"></select></div>
+        <div class="field"><label for="ptext">Text (optional)</label><input type="text" id="ptext" maxlength="40"></div>
+        <div class="field"><label for="pposition">Position</label><select id="pposition"></select></div>
+        <div class="field"><label for="psize">Size</label>
+          <select id="psize"><option>small</option><option selected>medium</option><option>large</option></select></div>
+        <div class="field"><label for="pseconds">Auto-off after seconds (0 = stays on)</label>
+          <input type="number" id="pseconds" min="0" max="86400" value="0"></div>
+        <div class="field"><label for="psound">Sound when it turns on</label><select id="psound"><option value="">None</option></select></div>
+        <div class="field"><label for="prepeat">Repeat the sound every … seconds (0 = once)</label>
+          <input type="number" id="prepeat" min="0" max="3600" value="0"></div>
+        <div class="field"><label for="pcolor">Colour</label>
+          <div class="row"><input type="color" id="pcolor" value="#ffcc00">
+          <label class="check" style="margin:0 0 0 8px!important"><input type="checkbox" id="pflash"> Flash</label></div></div>
+      </div>
+      <div class="field" style="margin-top:8px"><label>Show on profiles</label>
+        <label class="check"><input type="checkbox" id="pall" checked> All profiles</label>
+        <div id="pdisplays"></div>
+        <p class="hint">A duplicated profile is not added automatically; tick it here if it should show this popup.</p>
+      </div>
+      <div class="preview-box"><div class="popup size-medium" id="preview"></div></div>
+      <div class="row">
+        <button class="primary" id="psave">Save popup</button>
+        <span class="hint" id="pmsg"></span>
+      </div>
+    </form>
+  </section>
+</main>
+<script src="/static/common.js"></script>
+<script src="/static/icons.js"></script>
+<script src="/static/admin.js"></script>
+<script src="/static/popups.js"></script>
+</body>
+</html>

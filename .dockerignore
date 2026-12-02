@@ -1,0 +1,11 @@
+.git
+.gitignore
+.dockerignore
+docker-compose.yml
+README.md
+config/
+data/
+**/__pycache__
+**/*.pyc
+streamer/test_policy.py
+homeassistant/

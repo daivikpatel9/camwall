@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="en" class="view">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>Camwall</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body class="view">
+<div id="root">
+<div id="canvas"></div>
+<div id="message"></div>
+</div>
+<!-- static element: kiosk "autoplay audio" settings only apply to <audio> present in the HTML -->
+<audio id="camwallAudio" preload="auto"></audio>
+<script src="/static/common.js"></script>
+<script src="/static/icons.js"></script>
+<script src="/static/player.js"></script>
+<script src="/static/layoutmath.js"></script>
+<script src="/static/demo.js"></script>
+<script src="/static/audio.js"></script>
+<script src="/static/view.js"></script>
+<script>
+// Permanent link: the profile comes from the URL path only (?rotate=90|180|270 optional).
+CamView.setRotation(parseRotation(CamView.query.rotate));
+// This page is (one of) the profile's audio players: profile_<name>.
+if (displayNameFromPath()) CamAudio.init("profile_" + displayNameFromPath());
+CamView.create(displayNameFromPath(), { report: true, onAudio: CamAudio.handle });
+document.title = displayNameFromPath() + " · Camwall";
+</script>
+</body>
+</html>
