@@ -40,7 +40,10 @@ function topbar(active, extra) {
     if (a.open_mode) {
       bar.after(el("div", { class: "warnbar" },
         el("strong", null, "Admin pages are open to anyone on the network. "),
-        "Set ", el("code", null, "[admin] password"), " in the config file (anything but change-me) and restart camwall."));
+        ...(a.password_via === "env"
+          ? ["Set ", el("code", null, "CAMWALL_ADMIN_PASSWORD"), " in the container's settings (on Unraid: edit the camwall " +
+             "container's “Admin password” field; with Docker Compose: its environment) and restart camwall."]
+          : ["Set ", el("code", null, "[admin] password"), " in the config file (anything but change-me) and restart camwall."])));
     } else if (a.logged_in) {
       bar.append(el("button", { class: "ghost signout", title: "Sign out", onclick: async () => {
         await fetch("/api/logout", { method: "POST" }).catch(() => {});

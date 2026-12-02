@@ -3,6 +3,10 @@
 # cameras and Ring on its Cameras page; Home Assistant (MQTT), HTTP triggers
 # and video quality on its Settings page.
 # After editing this file: docker compose restart
+# This file is optional: the environment variables CAMWALL_ADMIN_USER,
+# CAMWALL_ADMIN_PASSWORD, CAMWALL_WEB_PORT, CAMWALL_SIGNALLING_PORT,
+# CAMWALL_HINT_PORT and CAMWALL_SIGNALLING_URL do the same, and a variable
+# that is set (not empty) wins over the value here.
 
 [admin]
 username = "admin"

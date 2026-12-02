@@ -1,11 +1,13 @@
 """Admin login for camwall (stdlib only).
 
-Credentials come from the config file's [admin] table. After a successful
+Credentials come from the config file's [admin] table, or the
+CAMWALL_ADMIN_USER / CAMWALL_ADMIN_PASSWORD environment variables, which win
+when set (see camwall_config.py). After a successful
 login the browser gets a long-lived cookie "<session id>.<expiry>.<hmac>"
 signed with HMAC-SHA256 using a random key kept in CAMWALL_DATA/secret.key,
 so a server restart does not log the admin out. Logging out revokes the
 session id (kept in CAMWALL_DATA/sessions_revoked.json until it expires);
-changing the password in the config signs every session out. If no password is set (or it is still
+changing the password (in the config or the environment) signs every session out. If no password is set (or it is still
 "change-me") the admin pages are open and every admin page shows a warning.
 
 The optional HTTP trigger key (show / popup triggers) is kept in
@@ -47,13 +49,18 @@ class Auth:
         self.access = self._load_access()
 
     # ---------------------------------------------------------- setup
-    def configure(self, cfg):
+    def configure(self, cfg, via="file"):
+        """cfg: the effective config (config file with the CAMWALL_ADMIN_*
+        environment variables applied). via: where the password is set,
+        "env" or "file" (only changes the advice in the log)."""
         admin = (cfg or {}).get("admin") or {}
         self.username = str(admin.get("username") or "admin")
         self.password = str(admin.get("password") or "")
         if self.open_mode:
-            self.log("auth: no admin password set (or still 'change-me'): the admin pages are OPEN. "
-                     "Set [admin] password in the config file and restart.")
+            how = ("Set the CAMWALL_ADMIN_PASSWORD environment variable (on Unraid: the container's "
+                   "'Admin password' field) and restart." if via == "env"
+                   else "Set [admin] password in the config file and restart.")
+            self.log("auth: no admin password set (or still 'change-me'): the admin pages are OPEN. " + how)
 
     @property
     def open_mode(self):

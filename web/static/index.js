@@ -253,11 +253,16 @@ function renderSetup(st) {
   const link = (href, text) => el("a", { class: "btn", href: href }, text);
   const pw = S.password;
   const steps = [
-    setupStep(1, pw, "Set an admin password", pw.done ? "The admin pages need a sign-in." : [
+    setupStep(1, pw, "Set an admin password", pw.done ? "The admin pages need a sign-in." : pw.via === "env" ? [
+      "Set the environment variable ", el("code", null, pw.variable || "CAMWALL_ADMIN_PASSWORD"),
+      " to your own password (not change-me) in the container's settings. On Unraid: Docker tab, click camwall, ",
+      "Edit, fill in “Admin password”, Apply. With Docker Compose: add it under ", el("code", null, "environment:"),
+      " and run ", el("code", null, "docker compose up -d"), "."] : [
       "This is the one thing set in the config file. In ", el("code", null, pw.config),
       pw.line ? ` (line ${pw.line}: ` : " (", el("code", null, pw.line_text || 'password = "change-me"'),
       ") put your own password instead of change-me, then restart camwall (",
-      el("code", null, "docker compose restart"), ")."]),
+      el("code", null, "docker compose restart"), "). Or set ", el("code", null, "CAMWALL_ADMIN_PASSWORD"),
+      " in the container's environment instead."]),
     setupStep(2, S.cameras, "Add your cameras",
       S.cameras.done ? `${S.cameras.count} camera${S.cameras.count === 1 ? "" : "s"}.` : "RTSP cameras (e.g. Reolink) with their address and password; Test checks each one.",
       link("/cameras#add", "Add camera")),

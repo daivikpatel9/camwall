@@ -91,8 +91,9 @@ async function loadAccess() {
   $("kRow").hidden = !a.trigger_key_required;
   const auth = await api("auth").catch(() => ({}));
   $("kExample").textContent = !a.trigger_key_required ? ""
-    : auth.open_mode ? "No effect yet: while the admin pages are open (no password in the config) anyone can trigger, " +
-      "key or not. Set [admin] password and restart camwall."
+    : auth.open_mode ? "No effect yet: while the admin pages are open (no admin password set) anyone can trigger, " +
+      "key or not. " + (auth.password_via === "env" ? "Set CAMWALL_ADMIN_PASSWORD in the container's settings"
+        : "Set [admin] password in the config file") + " and restart camwall."
     : `Example: ${location.origin}/api/displays/kitchen/show?show=cameras&seconds=60&key=${a.trigger_key}`;
 }
 $("kReq").onchange = async () => { await api("access", { method: "PUT", body: JSON.stringify({ trigger_key_required: $("kReq").checked }) }); loadAccess(); };

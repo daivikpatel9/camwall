@@ -9,3 +9,6 @@ data/
 **/*.pyc
 streamer/test_policy.py
 homeassistant/
+.github/
+unraid/
+web/tests/

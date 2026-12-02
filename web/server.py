@@ -81,7 +81,6 @@ from http.cookies import CookieError, SimpleCookie
 import sys
 import threading
 import time
-import tomllib
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -93,6 +92,9 @@ import audio as audio_mod        # noqa: E402  (stdlib-only sibling modules)
 import auth as auth_mod          # noqa: E402
 import idlecheck                 # noqa: E402
 import settings as settings_mod  # noqa: E402
+# camwall_config.py sits next to entrypoint.py (/app in the image), shared by all three processes.
+sys.path.append(str(Path(__file__).resolve().parent.parent))
+import camwall_config            # noqa: E402
 
 ROOT = Path(__file__).resolve().parent
 STATIC = ROOT / "static"
@@ -154,9 +156,10 @@ def log(msg):
 
 
 def load_config():
-    # utf-8-sig: Windows editors may save the file with a byte-order mark.
-    with open(CONFIG, "rb") as f:
-        return tomllib.loads(f.read().decode("utf-8-sig", "replace"))
+    """config.toml (optional) with the CAMWALL_* environment variables applied;
+    see camwall_config.py. Raises camwall_config.ConfigError if the file is not
+    valid TOML or a port is invalid."""
+    return camwall_config.load(CONFIG)[0]
 
 
 def hint_url():
@@ -165,8 +168,8 @@ def hint_url():
         return url
     port = 8445
     try:
-        port = int(load_config().get("server", {}).get("hint_port", 8445))
-    except (OSError, tomllib.TOMLDecodeError, ValueError, TypeError):
+        port = camwall_config.validated_server(load_config())["hint_port"]
+    except (OSError, ValueError, TypeError):
         pass
     return f"http://127.0.0.1:{port}/hint"
 
@@ -277,10 +280,7 @@ def merged_cameras(cfg):
 def public_config():
     """Config for browsers. Camera URLs hold passwords, so they stay server-side.
     Only whitelisted keys are copied; settings secrets never leave the server."""
-    try:
-        cfg = load_config()
-    except FileNotFoundError:
-        cfg = {}
+    cfg = load_config()
     server = cfg.get("server", {})
     return {
         "signalling_port": server.get("signalling_port", 8443),
@@ -293,7 +293,7 @@ def cameras():
     """[{id, name, ...}] or [] if nothing can be read."""
     try:
         return public_config()["cameras"]
-    except (OSError, tomllib.TOMLDecodeError, KeyError, TypeError):
+    except (OSError, ValueError, KeyError, TypeError):
         return []
 
 
@@ -1161,10 +1161,15 @@ def setup_state(host_header, web_port):
         screen_urls = [f"http://{ip}:{port}/" for ip in lan_addresses()]
     else:
         screen_urls = [f"http://{host_header}/"]
-    line_no, line = admin_password_line()
+    via = camwall_config.password_source(CONFIG)
+    if via == "file":
+        line_no, line = admin_password_line()
+        pw_step = {"via": "file", "config": str(CONFIG), "line": line_no, "line_text": line}
+    else:   # set (or to be set) as CAMWALL_ADMIN_PASSWORD; the value itself is never sent
+        pw_step = {"via": "env", "variable": camwall_config.ADMIN_ENV["password"]}
     default_ids = {t[0] for t in audio_mod.DEFAULT_TONES}
     steps = [
-        {"id": "password", "done": not AUTH.open_mode, "config": str(CONFIG), "line": line_no, "line_text": line},
+        dict(pw_step, id="password", done=not AUTH.open_mode),
         {"id": "cameras", "done": bool(cams), "count": len(cams)},
         {"id": "mqtt", "done": bool(mq.get("enabled") and mq.get("connected")), "enabled": bool(mq.get("enabled")),
          "error": mq.get("last_error") or ""},
@@ -1439,8 +1444,10 @@ class Handler(BaseHTTPRequestHandler):
         if p == ["api", "info"]:
             return self.send_json({"server_id": SERVER_ID, "name": "Camwall", "version": VERSION})
         if p == ["api", "auth"]:
-            return self.send_json({"open_mode": AUTH.open_mode, "logged_in": self.admin and not AUTH.open_mode,
-                                   "admin": self.admin})
+            a = {"open_mode": AUTH.open_mode, "logged_in": self.admin and not AUTH.open_mode, "admin": self.admin}
+            if AUTH.open_mode:   # for the warning bar: set it as CAMWALL_ADMIN_PASSWORD ("env") or in the file
+                a["password_via"] = camwall_config.password_source(CONFIG)
+            return self.send_json(a)
         if p == ["api", "settings"]:
             return self.send_json(dict(settings_mod.redact(SETTINGS.get()), mtime=SETTINGS.mtime()))
         if p == ["api", "settings", "status"]:
@@ -1471,7 +1478,7 @@ class Handler(BaseHTTPRequestHandler):
         if p == ["api", "config"]:
             try:
                 return self.send_json(public_config())
-            except (OSError, tomllib.TOMLDecodeError, KeyError) as e:
+            except (OSError, ValueError, KeyError) as e:
                 return self.send_json({"error": f"config: {e}"}, 500)
         if p == ["api", "displays"]:
             return self.send_json(saved_displays())
@@ -2274,17 +2281,16 @@ def start_mqtt():
 if __name__ == "__main__":
     DISPLAYS.mkdir(parents=True, exist_ok=True)
     try:
-        CFG = load_config()
-    except FileNotFoundError:
-        CFG = {}
-        log(f"config: {CONFIG} not found; running with defaults (admin open)")
-    except tomllib.TOMLDecodeError as e:
+        CFG, exists = camwall_config.load(CONFIG)
+        port = WEB_PORT = camwall_config.validated_server(CFG)["web_port"]
+    except camwall_config.ConfigError as e:
         # Never fall back to an open admin because of a typo in the file.
-        log(f"config: {CONFIG} is not valid TOML ({e}); fix it and restart")
+        log(f"config: {e}; fix it and restart")
         sys.exit(2)
-    port = WEB_PORT = int(os.environ.get("CAMWALL_WEB_PORT") or CFG.get("server", {}).get("web_port", 8080))
+    if not exists:
+        log(f"config: no config file at {CONFIG}; using environment variables and defaults")
     AUTH = auth_mod.Auth(DATA, log=log)
-    AUTH.configure(CFG)
+    AUTH.configure(CFG, via=camwall_config.password_source(CONFIG))
     SETTINGS.load(CFG)
     SERVER_ID = load_server_id()
     SOUNDS = audio_mod.SoundLibrary(DATA, log=log)

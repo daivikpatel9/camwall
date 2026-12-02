@@ -24,6 +24,49 @@ sub-streams, no fixed quality ladder.
 > encodes and decodes on the GPU, and plays a test stream through WebRTC.
 > Please report what you had to change.
 
+## Install on Unraid
+
+1. In the Unraid terminal (the `>_` icon at the top right), download the
+   template:
+
+       curl -fsSL -o /boot/config/plugins/dockerMan/templates-user/my-camwall.xml https://raw.githubusercontent.com/daivikpatel9/camwall/main/unraid/camwall.xml
+
+2. *Docker* tab > **Add Container** > *Template*: choose **camwall** (under
+   *User templates*) > fill in **Admin password** > **Apply**. Unraid pulls
+   `ghcr.io/daivikpatel9/camwall:latest` and starts it.
+3. Run the self-test once in the terminal and fix anything marked `FAIL`
+   (see "First run checklist"):
+
+       docker exec camwall python3 /app/streamer/streamer.py --selftest
+
+4. Open the admin panel from the camwall icon (*WebUI*), or
+   `http://<server>:8080/admin`, and continue with step 5 of "Install" below.
+
+Things to know on Unraid:
+
+- **Intel GPU.** Unraid 6.10 and later load the Intel graphics driver (`i915`)
+  by themselves when the hardware is there. Check in the terminal:
+  `ls -la /dev/dri` must list `card0` and `renderD128`. If it does not (some
+  newer CPUs), install the **Intel GPU TOP** plugin (by ich777, from the
+  *Apps* tab): it loads the driver and adds `intel_gpu_top` to watch the
+  GPU. The template passes `/dev/dri` to the container; camwall finds the
+  device's group by itself.
+- **Ports.** The container uses host networking, so ports **8080** (web) and
+  **8443** (signalling) must be free on the server (8445 too, internally).
+  Unraid's own web UI is on 80/443 by default, but other containers often
+  use 8080 or 8443 (a UniFi controller uses both). If one does, change
+  camwall's ports under *Show more settings* in the template (and the
+  wall-screen addresses with them).
+- **Data** is in `/mnt/user/appdata/camwall/data` (cameras with their
+  passwords, MQTT, Ring sign-in, layouts). Back up that folder, e.g. with the
+  *Appdata Backup* plugin. Keep it private: it holds secrets.
+- **Updates.** *Docker* tab > *Check for Updates* compares the `latest` image
+  with the published one; *apply update* pulls it and recreates the container
+  with the same settings and data. Run the self-test again afterwards.
+- **Admin password**: change it with *Edit* on the container (this signs
+  everyone out). Files in the data folder belong to `nobody:users` (the
+  template's `PUID` 99 / `PGID` 100).
+
 ## Requirements
 
 - A Linux machine with Docker and Docker Compose, ideally with an Intel CPU
@@ -42,14 +85,25 @@ the video needs (see the note at the top of the `Dockerfile`).
 ## Install
 
 1. Copy this folder to the server, e.g. `/opt/camwall`.
-2. Edit `config/config.toml`: set the admin **username and password**
-   (`[admin]`; that is all the file holds). While the password is empty or
-   still `change-me`, the admin pages are open to anyone on your network and
-   show a warning. `chmod 600 config/config.toml`.
+2. Set the admin **username and password**, either in `config/config.toml`
+   (`[admin]`; that is all the file holds; `chmod 600 config/config.toml`) or
+   as environment variables in `docker-compose.yml` (`CAMWALL_ADMIN_USER`,
+   `CAMWALL_ADMIN_PASSWORD`; the file is then optional). A variable that is
+   set wins over the file. While the password is empty or still `change-me`,
+   the admin pages are open to anyone on your network and show a warning.
 3. Build and start: `docker compose up -d --build`. The build checks that every
    GStreamer part camwall needs is in the image and stops with a clear message
-   if not. Watch the log once: `docker compose logs -f camwall`. With no
+   if not. Or skip the build and use the prebuilt image
+   `ghcr.io/daivikpatel9/camwall:latest` (see the comment in
+   `docker-compose.yml`; update with `docker compose pull && docker compose up -d`).
+   Watch the log once: `docker compose logs -f camwall`. With no
    cameras yet it says so and waits.
+
+   Plain `docker run` works too:
+
+       docker run -d --name camwall --network host --device /dev/dri \
+         --restart unless-stopped -v /opt/camwall/data:/data \
+         -e CAMWALL_ADMIN_PASSWORD='your-password' ghcr.io/daivikpatel9/camwall:latest
 4. Run the self-test (see "First run checklist") and fix anything it marks
    `FAIL` before going on.
 5. Open the admin panel `http://<server>:8080/admin` and sign in. The top bar
@@ -82,8 +136,16 @@ the video needs (see the note at the top of the `Dockerfile`).
 
 ### Where settings live, backups, starting over
 
-- `config/config.toml`: the admin login (`[admin]`), and optionally the ports
-  in `[server]`. Nothing else. Restart camwall after editing it.
+- `config/config.toml` (optional): the admin login (`[admin]`), and
+  optionally the ports in `[server]`. Nothing else. Restart camwall after
+  editing it. The same can be set with environment variables, which win when
+  set and not empty: `CAMWALL_ADMIN_USER` (default `admin`),
+  `CAMWALL_ADMIN_PASSWORD`, `CAMWALL_WEB_PORT` (8080),
+  `CAMWALL_SIGNALLING_PORT` (8443), `CAMWALL_HINT_PORT` (8445),
+  `CAMWALL_SIGNALLING_URL`. Without the file camwall runs on the variables
+  and defaults; a file that is not valid TOML stops camwall instead. `PUID` /
+  `PGID` (optional) choose the user and group the services run as and that
+  own `./data` (default: the image's user `camwall`, 1000).
 - `./data`: everything you set in the admin panel. `data/settings.json` holds
   the cameras (including their RTSP passwords), the MQTT link (with its
   password) and the Ring options; it is readable only by its owner (mode
@@ -617,14 +679,32 @@ auto-reload settings and the Mac start-up script above cover that.
 - `http://<server>:8080/d/<name>?demo=1`: fake video, for arranging layouts
   without loading the cameras.
 
+## Prebuilt image (maintainers)
+
+`.github/workflows/docker.yml` runs the unit tests
+(`python -m unittest discover -s streamer`, `python web/tests/test_envconfig.py`)
+and then builds the image. A push to `main` publishes
+`ghcr.io/daivikpatel9/camwall:latest` and `:<short commit sha>`; a tag such as
+`v1.2.3` publishes `:1.2.3` and `:1.2`. Pull requests only build.
+
+GitHub's documentation is not consistent about whether a new container
+package published from a public repository starts public or private. After
+the first run, check with `docker logout ghcr.io` and
+`docker pull ghcr.io/daivikpatel9/camwall:latest`. If that is denied, make it
+public once: your profile > **Packages** > **camwall** > **Package
+settings** > *Danger Zone* > **Change visibility** > Public (this cannot be
+undone). Unraid and anonymous `docker pull` need it public.
+
 ## Known limits
 
 - No camera audio (screens can play sounds, see "Sounds and audio").
 - Plain HTTP on your own network. If Home Assistant is opened over HTTPS, the
   browser blocks an `http://` iframe: put camwall behind an HTTPS reverse
   proxy for both the page and the signalling WebSocket (port 8443), and set
-  `signalling_url` in `[server]` to the proxied `wss://` address.
-- **Limited authentication.** The admin login (`[admin]` in `config.toml`)
+  `signalling_url` in `[server]` (or `CAMWALL_SIGNALLING_URL`) to the proxied
+  `wss://` address.
+- **Limited authentication.** The admin login (`[admin]` in `config.toml`, or
+  `CAMWALL_ADMIN_PASSWORD`)
   protects the admin pages and the settings. The wall-screen pages and the
   Home Assistant trigger URLs (`/api/displays/...`, `/api/popups/...`,
   `/api/audio/...`) stay open to anyone on your network unless you turn on

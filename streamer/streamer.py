@@ -34,7 +34,6 @@ import signal
 import sys
 import threading
 import time
-import tomllib
 from fractions import Fraction
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -46,6 +45,9 @@ from catalog import redact  # noqa: E402,F401  (re-exported; used below)
 from manager import Manager  # noqa: E402
 import probe as probe_mod  # noqa: E402
 import settings as settings_mod  # noqa: E402
+# camwall_config.py sits next to entrypoint.py (/app in the image), shared by all three processes.
+sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import camwall_config  # noqa: E402
 
 EXIT_RESTART = 75       # "please restart me" (settings that need a new process)
 
@@ -62,29 +64,15 @@ DEFAULT_ENCODER = {"va": "vah264lpenc", "software": "x264enc"}
 # Config
 # --------------------------------------------------------------------------
 
-class ConfigError(Exception):
-    pass
+ConfigError = camwall_config.ConfigError
 
 
-def load_config(path: str) -> dict:
-    try:
-        with open(path, "rb") as f:
-            # utf-8-sig: Windows editors may save the file with a byte-order mark
-            raw = tomllib.loads(f.read().decode("utf-8-sig"))
-    except FileNotFoundError:
-        raise ConfigError(f"config file not found: {path}")
-    except (tomllib.TOMLDecodeError, UnicodeDecodeError) as e:
-        raise ConfigError(f"{path}: {e}")
-
-    srv = raw.get("server", {})
-    if not isinstance(srv, dict):
-        raise ConfigError("[server] must be a table")
-    server = {}
-    for k, d in (("web_port", 8080), ("signalling_port", 8443), ("hint_port", 8445)):
-        v = srv.get(k, d)
-        if isinstance(v, bool) or not isinstance(v, int) or not (0 < v < 65536):
-            raise ConfigError(f"[server] {k} must be a port number")
-        server[k] = v
+def load_config(path: str, environ=None) -> dict:
+    """The config file (optional: missing = environment + defaults) with the
+    CAMWALL_* environment variables applied (camwall_config.py, shared with
+    the web service and the entrypoint)."""
+    raw, _exists = camwall_config.load(path, environ)
+    server = camwall_config.validated_server(raw)
     # Cameras, MQTT, Ring and encoder live in <data>/settings.json (admin UI).
     # Until that file exists, the old tables of this file are the fallback,
     # with the same validation; their problems are reported, not fatal.
@@ -1493,6 +1481,8 @@ def main(argv=None):
     except ConfigError as e:
         log.error("config: %s", e)
         return 2
+    if not os.path.exists(args.config):
+        log.info("config: no config file at %s; using environment variables and defaults", args.config)
     settings_path = args.settings or os.path.join(args.data, "settings.json")
     if args.check_config:
         rc = 0

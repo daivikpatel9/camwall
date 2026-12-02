@@ -1,0 +1,37 @@
+<?xml version="1.0"?>
+<Container version="2">
+  <Name>camwall</Name>
+  <Repository>ghcr.io/daivikpatel9/camwall:latest</Repository>
+  <Registry>https://github.com/daivikpatel9/camwall/pkgs/container/camwall</Registry>
+  <Network>host</Network>
+  <MyIP/>
+  <Shell>sh</Shell>
+  <Privileged>false</Privileged>
+  <Support>https://github.com/daivikpatel9/camwall/issues</Support>
+  <Project>https://github.com/daivikpatel9/camwall</Project>
+  <Overview>Self-hosted camera wall for wall screens (tablets, monitors) with Home Assistant control. Each camera's stream is pulled and decoded once on the Intel GPU (Quick Sync), and every tile on every screen gets its own hardware encoder sized to that tile, sent over WebRTC. Cameras, Ring, MQTT and layouts are set up in the web UI; this template only needs an admin password.&#xD;
+&#xD;
+Uses host networking: ports 8080 (web) and 8443 (WebRTC signalling) must be free on the server (change them under "Show more settings" if another container uses them, e.g. a UniFi controller on 8443). Needs the Intel iGPU at /dev/dri (Unraid loads the i915 driver by itself on 6.10 and later; check with: ls /dev/dri). Without it, choose the Software encoder in camwall's settings.&#xD;
+&#xD;
+After the first start run the self-test in the Unraid terminal: docker exec camwall python3 /app/streamer/streamer.py --selftest</Overview>
+  <Category>HomeAutomation: Security:</Category>
+  <WebUI>http://[IP]:[PORT:8080]/</WebUI>
+  <TemplateURL>https://raw.githubusercontent.com/daivikpatel9/camwall/main/unraid/camwall.xml</TemplateURL>
+  <Icon>https://raw.githubusercontent.com/daivikpatel9/camwall/main/unraid/camwall.png</Icon>
+  <ExtraParams>--restart=unless-stopped --stop-timeout=20</ExtraParams>
+  <PostArgs/>
+  <CPUset/>
+  <Requires>An Intel CPU with integrated graphics (Quick Sync) for hardware video; /dev/dri must exist on the server. Ports 8080 and 8443 free on the server (host networking).</Requires>
+  <Config Name="Admin username" Target="CAMWALL_ADMIN_USER" Default="admin" Mode="" Description="User name for camwall's admin pages." Type="Variable" Display="always" Required="true" Mask="false">admin</Config>
+  <Config Name="Admin password" Target="CAMWALL_ADMIN_PASSWORD" Default="" Mode="" Description="Password for camwall's admin pages. While it is empty (or change-me) the admin pages are open to anyone on your network. Changing it signs everyone out." Type="Variable" Display="always" Required="true" Mask="true"></Config>
+  <Config Name="Data" Target="/data" Default="/mnt/user/appdata/camwall/data" Mode="rw" Description="Everything set in camwall's web UI: cameras (with their passwords), MQTT, Ring sign-in, layouts, devices, sounds. Back this folder up." Type="Path" Display="always" Required="true" Mask="false">/mnt/user/appdata/camwall/data</Config>
+  <Config Name="Intel GPU" Target="/dev/dri" Default="/dev/dri" Mode="" Description="Intel iGPU for Quick Sync (VA-API). Remove only if you use camwall's Software encoder." Type="Device" Display="always" Required="false" Mask="false">/dev/dri</Config>
+  <Config Name="Config folder (optional)" Target="/config" Default="/mnt/user/appdata/camwall/config" Mode="ro" Description="Optional. A config.toml here can hold [admin] and [server] settings instead of the variables; a variable that is set wins over the file." Type="Path" Display="advanced" Required="false" Mask="false">/mnt/user/appdata/camwall/config</Config>
+  <Config Name="Web UI port" Target="CAMWALL_WEB_PORT" Default="8080" Mode="" Description="Port of the web UI and wall pages (host networking: must be free on the server). If you change it, also change the WebUI address under Advanced View." Type="Variable" Display="advanced" Required="false" Mask="false">8080</Config>
+  <Config Name="Signalling port" Target="CAMWALL_SIGNALLING_PORT" Default="8443" Mode="" Description="WebRTC signalling port; the wall screens connect to it directly (must be free on the server)." Type="Variable" Display="advanced" Required="false" Mask="false">8443</Config>
+  <Config Name="Internal port" Target="CAMWALL_HINT_PORT" Default="8445" Mode="" Description="Internal port between camwall's services, on 127.0.0.1 only (must be free on the server)." Type="Variable" Display="advanced" Required="false" Mask="false">8445</Config>
+  <Config Name="Signalling URL" Target="CAMWALL_SIGNALLING_URL" Default="" Mode="" Description="Only behind an HTTPS reverse proxy: the proxied wss:// address of the signalling port, e.g. wss://camwall.example.lan/signalling. Leave empty otherwise." Type="Variable" Display="advanced" Required="false" Mask="false"></Config>
+  <Config Name="PUID" Target="PUID" Default="99" Mode="" Description="User id the services run as and that owns the files in the data folder (Unraid: 99 = nobody)." Type="Variable" Display="advanced" Required="false" Mask="false">99</Config>
+  <Config Name="PGID" Target="PGID" Default="100" Mode="" Description="Group id for the same (Unraid: 100 = users). GPU access is added automatically." Type="Variable" Display="advanced" Required="false" Mask="false">100</Config>
+  <Config Name="Debug logging" Target="CAMWALL_DEBUG" Default="" Mode="" Description="Set to 1 for more detailed streamer logs." Type="Variable" Display="advanced" Required="false" Mask="false"></Config>
+</Container>

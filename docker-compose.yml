@@ -2,6 +2,9 @@ services:
   camwall:
     build: .
     image: camwall:local
+    # Or use the prebuilt image instead of building: remove the two lines
+    # above and uncomment this one (update with: docker compose pull && docker compose up -d).
+    # image: ghcr.io/daivikpatel9/camwall:latest
     container_name: camwall
     restart: unless-stopped
     stop_grace_period: 20s           # the entrypoint gives the three services 10 s to stop cleanly
@@ -14,11 +17,21 @@ services:
     devices:
       - /dev/dri:/dev/dri          # Intel GPU (Quick Sync); group access is handled automatically
     volumes:
-      - ./config:/config:ro        # config.toml: the admin login (and optional ports) only
+      - ./config:/config:ro        # config.toml: the admin login (and optional ports) only. Optional:
+                                   # the CAMWALL_* variables below do the same (a set variable wins).
       - ./data:/data               # everything set in the admin panel: cameras, MQTT, Ring (settings.json,
                                    # holds passwords), layouts, popups, Ring sign-in. Back this folder up.
     environment:
       TZ: Europe/London
+      # Instead of config.toml (a variable that is set and not empty wins over the file):
+      # CAMWALL_ADMIN_USER: admin
+      # CAMWALL_ADMIN_PASSWORD: "your-password"   # empty or change-me = admin pages open
+      # CAMWALL_WEB_PORT: "8080"
+      # CAMWALL_SIGNALLING_PORT: "8443"
+      # CAMWALL_HINT_PORT: "8445"
+      # CAMWALL_SIGNALLING_URL: "wss://camwall.example.lan/signalling"   # only behind an HTTPS proxy
+      # PUID: "1000"               # user/group the services run as and that owns ./data
+      # PGID: "1000"               # (default: the image's camwall user, 1000)
       # LIBVA_DRIVER_NAME: iHD     # already the default in the image (Intel)
       # CAMWALL_DEBUG: "1"         # more detailed streamer logs
       # GST_DEBUG: "2"             # GStreamer warnings too

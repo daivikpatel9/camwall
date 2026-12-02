@@ -73,9 +73,15 @@ ENV LIBVA_DRIVER_NAME=iHD \
     CAMWALL_DATA=/data
 
 WORKDIR /app
-COPY entrypoint.py /app/entrypoint.py
+COPY entrypoint.py camwall_config.py /app/
 COPY streamer/ /app/streamer/
 COPY web/ /app/web/
+
+# Usable without any mounted config: /config/config.toml is optional (the
+# CAMWALL_ADMIN_PASSWORD etc. environment variables replace it) and /data is
+# created here, so a container started without volumes still runs (its data
+# is then lost with the container; mount /data to keep it).
+RUN mkdir -p /config /data && chown camwall:camwall /data
 
 # Fail the build (instead of the first `docker compose up`) when an element,
 # property, signal or typelib camwall needs is missing. No GPU at build time:

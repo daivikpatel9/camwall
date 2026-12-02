@@ -10,7 +10,10 @@ If any of them exits, the others are stopped and the container exits, so
 Docker's restart policy brings everything back together. SIGTERM (docker
 stop) is passed on to all three.
 
-config.toml only holds the admin login (and optional ports). Everything else
+config.toml only holds the admin login (and optional ports), and is
+optional: the CAMWALL_ADMIN_USER / CAMWALL_ADMIN_PASSWORD / CAMWALL_*_PORT
+environment variables do the same and win when set (camwall_config.py, which
+all three services use too). Everything else
 is in /data: settings.json (cameras, MQTT, Ring, encoder; written by the web
 service, read and live-reloaded by the streamer; kept 0600), the Ring token
 (ring_token.json, 0600), discovered cameras, snapshots, camera sizes.
@@ -21,7 +24,10 @@ starts it again (restart: unless-stopped).
 
 Runs as root only long enough to make /data writable and to find the group
 that owns the GPU device nodes; the three services run as user 'camwall'
-with that group added, so no host-specific group id has to be configured.
+(uid 1000) with that group added, so no host-specific group id has to be
+configured. PUID / PGID (optional, e.g. 99 / 100 on Unraid, the owner of
+/mnt/user/appdata) make the services run as that user and group instead, so
+the files in /data keep the owner the host expects.
 """
 
 import glob
@@ -31,9 +37,11 @@ import socket
 import subprocess
 import sys
 import time
-import tomllib
 
 APP = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, APP)
+import camwall_config  # noqa: E402  (shared with web/server.py and streamer/streamer.py)
+
 CONFIG = os.environ.get("CAMWALL_CONFIG", "/config/config.toml")
 DATA = os.environ.get("CAMWALL_DATA", "/data")
 USER = "camwall"
@@ -45,36 +53,67 @@ def say(msg):
 
 
 def read_config(path):
-    with open(path, "rb") as f:
-        # utf-8-sig: Windows editors may save the file with a byte-order mark
-        return tomllib.loads(f.read().decode("utf-8-sig"))
+    """The config file with the CAMWALL_* environment variables applied.
+    A missing file is {} plus the environment; invalid TOML raises ConfigError."""
+    return camwall_config.load(path)[0]
+
+
+def run_as(pw, environ=None):
+    """(uid, gid, home) for the services: PUID/PGID if set, else user camwall."""
+    environ = os.environ if environ is None else environ
+    uid, gid = pw.pw_uid, pw.pw_gid
+    for name in ("PUID", "PGID"):
+        v = camwall_config.env_value(name, environ)
+        if v is None:
+            continue
+        try:
+            n = int(v.strip())
+            if n < 0:
+                raise ValueError
+        except ValueError:
+            raise camwall_config.ConfigError(f"{name} must be a number (a user or group id), not {v!r}")
+        if name == "PUID":
+            uid = n
+        else:
+            gid = n
+    return uid, gid, pw.pw_dir
 
 
 def main():
     try:
-        cfg = read_config(CONFIG)
-    except FileNotFoundError:
-        say(f"ERROR: no config at {CONFIG}. Mount your config folder at /config "
-            "(docker-compose.yml: ./config:/config:ro) and copy the example config.toml into it.")
+        cfg, exists = camwall_config.load(CONFIG)
+        srv = camwall_config.validated_server(cfg)
+    except camwall_config.ConfigError as e:
+        say(f"ERROR: {e}")
         return 2
-    except (tomllib.TOMLDecodeError, UnicodeDecodeError) as e:
-        say(f"ERROR: {CONFIG} is not valid TOML: {e}")
-        return 2
-    srv = cfg.get("server", {})
-    sig_port = int(srv.get("signalling_port", 8443))
-    web_port = int(srv.get("web_port", 8080))
+    if not exists:
+        say(f"no config file at {CONFIG}; using environment variables (CAMWALL_ADMIN_PASSWORD, ...) and defaults")
+    sig_port, web_port, hint_port = srv["signalling_port"], srv["web_port"], srv["hint_port"]
 
     os.makedirs(DATA, exist_ok=True)
     popen_kw = {}
     if os.geteuid() == 0:
         import pwd          # Unix only; imported here so read_config() is testable anywhere
         pw = pwd.getpwnam(USER)
+        try:
+            uid, gid, home = run_as(pw)
+        except camwall_config.ConfigError as e:
+            say(f"ERROR: {e}")
+            return 2
+        if (uid, gid) != (pw.pw_uid, pw.pw_gid):
+            say(f"running the services as uid {uid}, gid {gid} (PUID/PGID)")
+            if uid == 0:
+                say("warning: PUID=0 runs the services as root")
+            try:   # the home folder must be writable for that user too
+                os.chown(home, uid, gid)
+            except OSError as e:
+                say(f"warning: cannot chown {home}: {e}")
         for root, dirs, files in os.walk(DATA):
             for n in [root] + [os.path.join(root, x) for x in dirs + files]:
                 try:
                     st = os.lstat(n)
-                    if st.st_uid != pw.pw_uid:
-                        os.lchown(n, pw.pw_uid, pw.pw_gid)
+                    if st.st_uid != uid or st.st_gid != gid:
+                        os.lchown(n, uid, gid)
                 except OSError as e:
                     say(f"warning: cannot chown {n}: {e}")
         # settings.json holds camera/MQTT/Ring passwords; the Ring refresh token
@@ -91,8 +130,7 @@ def main():
             say(f"GPU device nodes found (group ids {gpu_gids}); services get access to them")
         else:
             say("no /dev/dri devices in the container (fine for encoder mode \"software\")")
-        popen_kw = dict(user=pw.pw_uid, group=pw.pw_gid, extra_groups=gpu_gids)
-        home = pw.pw_dir
+        popen_kw = dict(user=uid, group=gid, extra_groups=gpu_gids)
     else:
         home = os.environ.get("HOME", "/tmp")
 
@@ -101,7 +139,12 @@ def main():
         "HOME": home,
         "CAMWALL_CONFIG": CONFIG,
         "CAMWALL_DATA": DATA,
+        # The effective ports (environment > config file > default), so every
+        # service uses exactly what the entrypoint used. The admin login is not
+        # exported: the web service reads it itself (to know where it is set).
         "CAMWALL_WEB_PORT": str(web_port),
+        "CAMWALL_SIGNALLING_PORT": str(sig_port),
+        "CAMWALL_HINT_PORT": str(hint_port),
         "PYTHONUNBUFFERED": "1",
     })
     env.setdefault("XDG_CACHE_HOME", "/tmp/cache")
