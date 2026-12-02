@@ -1035,6 +1035,22 @@ class Camera:
         p = self.pipeline
         if p is None:
             return
+        self._size_lock = None
+        if from_ring:
+            # Ring changes the picture size while streaming (1080p -> 720p ->
+            # 360p as it adapts). webrtcsink's per-viewer encoders keep the size
+            # they started with, so a smaller frame is read with the old row
+            # length: repeated, green pictures. Scale every frame to one fixed
+            # size (the largest this camera has sent) before it goes on.
+            gpu = va and getattr(self, "va_mem_effective", False)
+            scaler = Gst.ElementFactory.make("vapostproc" if gpu else "videoscale", None)
+            lock = Gst.ElementFactory.make("capsfilter", None)
+            if scaler is not None and lock is not None:
+                if scaler.find_property("add-borders") is not None:
+                    scaler.set_property("add-borders", False)
+                els += [scaler, lock]
+                self._size_lock = (lock, "video/x-raw(memory:VAMemory)" if gpu else "video/x-raw")
+                els[2].get_static_pad("src").add_probe(Gst.PadProbeType.EVENT_DOWNSTREAM, self._probe_size_lock)
         if from_ring:
             depay = els[0]
             for prop in ("request-keyframe", "wait-for-keyframe"):
@@ -1062,6 +1078,32 @@ class Camera:
         res = pad.link(els[0].get_static_pad("sink"))
         self.log(logging.INFO, "%s stream is %s, decoding with %s (link %s)",
                  "Ring" if from_ring else "camera", codec.upper(), names[2], res.value_nick)
+
+    def _probe_size_lock(self, pad, info):
+        """Decoder output caps: fix the size webrtcsink sees (see _link_decoder)."""
+        ev = info.get_event()
+        if ev is None or ev.type != Gst.EventType.CAPS:
+            return Gst.PadProbeReturn.OK
+        try:
+            st = ev.parse_caps().get_structure(0)
+            ok_w, w = st.get_int("width")
+            ok_h, h = st.get_int("height")
+            if not (ok_w and ok_h and w > 0 and h > 0):
+                return Gst.PadProbeReturn.OK
+            best = getattr(self, "_max_src", None)
+            if best is None or w * h > best[0] * best[1]:
+                best = self._max_src = (w, h)       # remembered across sessions of this camera
+            sl = self._size_lock
+            if sl is not None and not getattr(sl[0], "_camwall_locked", False):
+                lock, mem = sl
+                lock._camwall_locked = True
+                lock.set_property("caps", Gst.Caps.from_string(
+                    f"{mem},width={best[0]},height={best[1]},pixel-aspect-ratio=1/1"))
+                self.log(logging.INFO, "picture size fixed at %dx%d for the viewers (camera sends %dx%d now)",
+                         best[0], best[1], w, h)
+        except Exception:
+            log.exception("size lock")
+        return Gst.PadProbeReturn.OK
 
     # ---- stills: a JPEG from the already-decoded video every few seconds
     #
