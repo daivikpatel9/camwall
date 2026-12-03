@@ -7,7 +7,8 @@ UI), validated and normalised for the streamer. Pure Python, unit tested.
    "stills":  {"live_sample_seconds", "http_seconds"},
    "mqtt":    {"enabled", "host", "port", "username", "password", "discovery_prefix", "base_topic"},
    "ring":    {"mqtt", "mqtt_topic", "rtsp_host", "rtsp_port", "rtsp_user", "rtsp_password", "direct",
-               "prefer", "idle_stop_seconds", "snapshot_seconds", "battery_snapshot_seconds", "exclude"},
+               "prefer", "idle_stop_seconds", "snapshot_seconds", "battery_snapshot_seconds", "exclude",
+               "webrtc_feedback", ...},
    "encoder": {"mode", "element", "bits_per_pixel", "min_height", "min_fps", "min_bitrate",
                "start_bitrate", "max_bitrate", "smooth_mitigation", "va_memory"}}
 

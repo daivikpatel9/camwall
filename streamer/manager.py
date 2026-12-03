@@ -44,6 +44,9 @@ RING_DEFAULTS = {
     # Ring's own clients (ring-client-api, python-ring-doorbell's ICE_SERVERS)
     # use Amazon Kinesis Video STUN on UDP 443.
     "stun_server": "stun://stun.kinesisvideo.us-east-1.amazonaws.com:443",
+    # direct live view: offer Ring receiver feedback (NACK retransmission
+    # requests, transport-wide congestion feedback) like go2rtc does
+    "webrtc_feedback": True,
     "exclude": [],
     "fallback": True,
     "fallback_after": 3,
@@ -146,10 +149,11 @@ def parse_ring_config(raw: dict) -> dict:
     if not isinstance(ex, list) or not all(isinstance(x, str) for x in ex):
         raise RingConfigError("[ring] exclude must be a list of camera ids or names")
     out["exclude"] = list(ex)
-    if "fallback" in r:
-        if not isinstance(r["fallback"], bool):
-            raise RingConfigError("[ring] fallback must be true or false")
-        out["fallback"] = r["fallback"]
+    for k in ("fallback", "webrtc_feedback"):
+        if k in r:
+            if not isinstance(r[k], bool):
+                raise RingConfigError(f"[ring] {k} must be true or false")
+            out[k] = r[k]
     for k, lo, hi in (("fallback_after", 1, 20), ("wake_min_gap_seconds", 0, 3600),
                       ("battery_max_live_seconds_per_hour", 0, 3600)):
         if k in r:

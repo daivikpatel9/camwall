@@ -246,6 +246,7 @@ function fillRing(r) {
   cf("rPassiveSnap").value = r.passive_snapshot_seconds ?? "";
   cf("rStun").value = r.stun_server ?? "";
   cf("rFallback").checked = r.fallback !== false;
+  cf("rFeedback").checked = r.webrtc_feedback !== false;
   cf("rFallbackAfter").value = r.fallback_after ?? "";
   cf("rWakeGap").value = r.wake_min_gap_seconds ?? "";
   cf("rMaxLive").value = r.battery_max_live_seconds_per_hour ?? "";
@@ -283,7 +284,8 @@ function ringFromForm() {
     rtsp_host: cf("rHost").value, rtsp_port: cf("rPort").value ? +cf("rPort").value : null,
     prefer: cf("rPrefer").value, idle_stop_seconds: numOr("rIdle", 20),
     snapshot_seconds: numOr("rSnap", 60), battery_snapshot_seconds: numOr("rBatSnap", 0), passive_snapshot_seconds: numOr("rPassiveSnap", 120),
-    stun_server: cf("rStun").value.trim(), fallback: cf("rFallback").checked, fallback_after: numOr("rFallbackAfter", 3),
+    stun_server: cf("rStun").value.trim(), fallback: cf("rFallback").checked,
+    webrtc_feedback: cf("rFeedback").checked, fallback_after: numOr("rFallbackAfter", 3),
     wake_min_gap_seconds: numOr("rWakeGap", 30), battery_max_live_seconds_per_hour: numOr("rMaxLive", 900),
     exclude: [...ex] });
   return r;

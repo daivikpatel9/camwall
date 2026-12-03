@@ -103,6 +103,8 @@
           </div>
           <label class="switch"><input type="checkbox" id="rFallback" data-path="ring.fallback">
             <span>Automatic fallback<small>When a camera is found both ways and its source keeps failing, try the other source (direct ↔ ring-mqtt).</small></span></label>
+          <label class="switch"><input type="checkbox" id="rFeedback" data-path="ring.webrtc_feedback">
+            <span>Network feedback to Ring (direct live view)<small>Ask Ring to resend lost video packets and report the connection quality, so Ring does not lower the picture needlessly. Turn off if direct live view got worse.</small></span></label>
           <div class="notice quiet">Battery cameras: every live view wakes the camera and costs battery. The limits below stop screens from waking one too often.</div>
           <div class="form-grid">
             <div class="field"><label for="rWakeGap">Minimum gap between wakes (s)</label>

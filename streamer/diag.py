@@ -65,8 +65,13 @@ def humanize(reason, kind: str = "rtsp", battery: bool | None = None) -> str:
         return ("Ring refused the live view (403): check that live view is allowed for this camera "
                 "(Ring app: Modes / shared-user permissions) and the camera's plan")
     if _has(s, "ice") and _has(s, "fail"):
-        return ("WebRTC connection to Ring failed (ICE): outgoing UDP from the container seems blocked. "
-                "Allow outgoing UDP (any port) from the camwall container, or try another STUN server")
+        # streamer.ring_ice_failure_reason() mentions UDP only while no Ring
+        # live view has connected since start: then the network is suspect.
+        if _has(s, "udp"):
+            return ("WebRTC connection to Ring failed (ICE): outgoing UDP from the container seems blocked. "
+                    "Allow outgoing UDP (any port) from the camwall container, or try another STUN server")
+        return ("Ring or the camera did not complete the connection this time (camera busy, asleep or on "
+                "weak Wi-Fi); camwall retries")
     if _has(s, "battery protection"):
         return raw[0].upper() + raw[1:]
     if ring and _has(s, "offline", "disconnected", "not connected to wi"):
@@ -142,6 +147,44 @@ def fix_answer_directions(offer: str, answer: str) -> str:
             sec = re.sub(r"(?m)^a=sendrecv(\s*)$", r"a=sendonly\1", sec, count=1)
         out.append(sec)
     return head + "".join(out)
+
+
+def _ext_name(uri: str) -> str:
+    """Short name of a header extension URI (…/transport-wide-cc-extensions-01
+    -> transport-wide-cc-extensions-01, urn:ietf:params:rtp-hdrext:toffset -> toffset)."""
+    uri = uri.strip().rstrip("/")
+    return re.split(r"[/:]", uri)[-1][:60] or "?"
+
+
+def sdp_media_summary(sdp, media: str = "video") -> str:
+    """One log line for one m-section of an SDP: codecs, rtcp-fb, extmap,
+    direction. Built only from those attributes, so ICE credentials and
+    fingerprints never end up in the log."""
+    if not isinstance(sdp, str):
+        return f"{media}: no SDP"
+    _, secs = _sections(sdp)
+    sec = next((s for s in secs if s.startswith(f"m={media} ")), None)
+    if sec is None:
+        return f"{media}: no {media} section"
+    mline = sec.splitlines()[0].split()
+    port = mline[1] if len(mline) > 1 else "?"
+    if port == "0":
+        return f"{media}: rejected (port 0)"
+    codecs = [f"{name}/{pt}" for pt, name in re.findall(r"(?m)^a=rtpmap:(\d+) ([A-Za-z0-9_.-]+)/", sec)]
+    fbs = []
+    for val in re.findall(r"(?m)^a=rtcp-fb:(?:\d+|\*) ([^\r\n]+?)\s*$", sec):
+        val = " ".join(val.split())[:30]
+        if val not in fbs:
+            fbs.append(val)
+    exts = [f"{i} {_ext_name(u)}" for i, u in re.findall(r"(?m)^a=extmap:(\d+)(?:/\w+)? (\S+)", sec)]
+    fmtp = re.search(r"(?m)^a=fmtp:\d+ .*?profile-level-id=([0-9A-Fa-f]{6})", sec)
+    parts = [f"{media}: " + (", ".join(codecs) or "no codecs"),
+             "rtcp-fb: " + (", ".join(fbs) or "none"),
+             "extmap: " + (", ".join(exts) or "none")]
+    if fmtp:
+        parts.append("profile-level-id " + fmtp.group(1))
+    parts.append(_direction(sec) or "no direction")
+    return "; ".join(parts)
 
 
 def candidate_type(cand) -> str | None:

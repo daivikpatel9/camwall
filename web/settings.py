@@ -40,7 +40,8 @@ DEFAULTS = {
     "ring": {"mqtt": False, "mqtt_topic": "ring", "rtsp_host": "", "rtsp_port": None, "rtsp_user": "",
              "rtsp_password": "", "direct": False, "prefer": "mqtt", "idle_stop_seconds": 20,
              "snapshot_seconds": 60, "battery_snapshot_seconds": 0, "passive_snapshot_seconds": 120, "exclude": [],
-             "stun_server": "stun://stun.kinesisvideo.us-east-1.amazonaws.com:443", "fallback": True,
+             "stun_server": "stun://stun.kinesisvideo.us-east-1.amazonaws.com:443", "webrtc_feedback": True,
+             "fallback": True,
              "fallback_after": 3, "wake_min_gap_seconds": 30, "battery_max_live_seconds_per_hour": 900,
              "cameras": {}},
     "encoder": {"mode": "va", "element": "", "bits_per_pixel": 0.08, "min_height": 180, "min_fps": 5,
@@ -369,6 +370,7 @@ def validate(s):
     if stun and not re.match(r"^stun://[A-Za-z0-9.\-\[\]:]+:\d{1,5}$", stun):
         errs.add("ring.stun_server", "use stun://host:port (empty = the default, Ring's own STUN server)")
     orr["stun_server"] = stun
+    orr["webrtc_feedback"] = _bool(errs, "ring.webrtc_feedback", r.get("webrtc_feedback", True))
     orr["fallback"] = _bool(errs, "ring.fallback", r.get("fallback", True))
     for k, lo, hi in (("fallback_after", 1, 20), ("wake_min_gap_seconds", 0, 3600),
                       ("battery_max_live_seconds_per_hour", 0, 3600)):

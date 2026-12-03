@@ -106,8 +106,11 @@ class WebWrittenSettingsAreApplied(unittest.TestCase):
             self.assertIsNotNone(parts, ring)
         parts, _ = self.roundtrip(ring={"cameras": cams})
         self.assertEqual(parts["ring"]["cameras"]["ring_aabb"]["source"], "mqtt")
+        self.assertIs(parts["ring"]["webrtc_feedback"], True)                 # default on
+        parts, _ = self.roundtrip(ring={"webrtc_feedback": False})
+        self.assertIs(parts["ring"]["webrtc_feedback"], False)
         for bad in ({"cameras": {"ring_x": {"snapshot_seconds": 5}}}, {"cameras": {"bad id": {}}},
-                    {"fallback_after": 0}, {"stun_server": "stun.l.google.com"}):
+                    {"fallback_after": 0}, {"stun_server": "stun.l.google.com"}, {"webrtc_feedback": "yes"}):
             data, errs = self.web.validate(dict(self.web.DEFAULTS, ring=dict(self.web.DEFAULTS["ring"], **bad)))
             self.assertTrue(errs, bad)
 

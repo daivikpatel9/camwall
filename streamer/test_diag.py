@@ -42,6 +42,41 @@ class HumanizeTests(unittest.TestCase):
         self.assertNotIn("hunter2", h("weird rtsp://a:hunter2@h/x thing"))
         self.assertTrue(h("").startswith("Unknown"))
 
+    def test_ice_failure_after_a_working_session_is_not_blamed_on_udp(self):
+        from streamer import ring_ice_failure_reason
+        first = diag.humanize(ring_ice_failure_reason(False), "ring")
+        later = diag.humanize(ring_ice_failure_reason(True), "ring")
+        self.assertIn("UDP", first)
+        self.assertNotIn("UDP", later)
+        self.assertIn("camwall retries", later)
+
+
+ANSWER_FULL = ("v=0\r\no=- 2 0 IN IP4 1.2.3.4\r\ns=-\r\nt=0 0\r\na=fingerprint:sha-256 AB:CD:EF\r\n"
+               "m=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=mid:0\r\na=rtpmap:111 opus/48000/2\r\na=sendonly\r\n"
+               "m=video 9 UDP/TLS/RTP/SAVPF 96 97\r\na=mid:1\r\na=ice-ufrag:SECRETUFRAG\r\n"
+               "a=ice-pwd:SECRETPWD\r\na=fingerprint:sha-256 12:34:56\r\n"
+               "a=extmap:3 http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01\r\n"
+               "a=rtpmap:96 H264/90000\r\na=rtcp-fb:96 nack\r\na=rtcp-fb:96 nack pli\r\n"
+               "a=rtcp-fb:96 transport-cc\r\na=fmtp:96 packetization-mode=1;profile-level-id=640029\r\n"
+               "a=rtpmap:97 rtx/90000\r\na=fmtp:97 apt=96\r\na=sendonly\r\n")
+
+
+class SdpSummaryTests(unittest.TestCase):
+    def test_video_summary(self):
+        s = diag.sdp_media_summary(ANSWER_FULL, "video")
+        self.assertEqual(s, "video: H264/96, rtx/97; rtcp-fb: nack, nack pli, transport-cc; "
+                            "extmap: 3 draft-holmer-rmcat-transport-wide-cc-extensions-01; "
+                            "profile-level-id 640029; sendonly")
+        for secret in ("SECRET", "12:34", "AB:CD", "fingerprint", "ice-"):
+            self.assertNotIn(secret, s)
+
+    def test_degenerate(self):
+        self.assertIn("none", diag.sdp_media_summary(ANSWER, "video"))
+        self.assertEqual(diag.sdp_media_summary(ANSWER.replace("m=video 9", "m=video 0"), "video"),
+                         "video: rejected (port 0)")
+        self.assertEqual(diag.sdp_media_summary("v=0\r\n", "video"), "video: no video section")
+        self.assertEqual(diag.sdp_media_summary(None), "video: no SDP")
+
 
 OFFER = ("v=0\r\no=- 1 0 IN IP4 0.0.0.0\r\ns=-\r\nt=0 0\r\n"
          "m=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=mid:audio0\r\na=recvonly\r\n"

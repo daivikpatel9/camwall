@@ -140,6 +140,72 @@ class AppTests(unittest.TestCase):
         fn()
         self.assertIsNotNone(cam.pipeline)
 
+    def direct_cam(self):
+        app = self.app
+        app.manager.registry.set_source("ring", [Entry(id="ring_bb", name="Front", kind="ring", on_demand=True,
+                                                       idle_stop=20.0, device_id="bb")])
+        app.sync_cameras()
+        app.hints.set("peer1", {"ring_bb": {"w": 640, "h": 360, "fit": "letterbox"}})
+        app._demand()
+        cam = app.by_id["ring_bb"]
+        self.assertIsNotNone(cam.pipeline)
+        cam.rtp_in = cam._rtp_seen = 0
+        cam.last_rtp = cam._kf_asked = 0.0
+        cam.last_buffer = cam.healthy_since = self.now[0]
+        return cam
+
+    def tick(self, cam, seconds, rtp=True):
+        """Advance in 2 s watchdog ticks; RTP packets arrive on each when rtp."""
+        for _ in range(int(seconds // 2)):
+            self.now[0] += 2
+            if rtp:
+                cam.rtp_in += 50
+            cam.watchdog(self.now[0])
+
+    def test_ring_weak_stream_waits_longer_while_rtp_arrives(self):
+        cam = self.direct_cam()
+        asked = []
+        cam._rtc_request_keyframe = lambda gen: asked.append(gen)
+        self.tick(cam, 4)
+        cam.last_buffer = self.now[0]                                # last picture
+        with self.assertLogs("camwall", "INFO") as cm:
+            self.tick(cam, 24)                                       # 24 s without a picture, packets flowing
+        self.assertIsNotNone(cam.pipeline)                           # not torn down (stall = 10 s)
+        self.assertTrue(asked)
+        self.assertTrue(any("video packets still arrive" in m for m in cm.output))
+        self.tick(cam, 8)                                            # beyond 3 x stall
+        self.assertIsNone(cam.pipeline)
+        self.assertIn("although video packets kept arriving", cam.state)
+
+    def test_ring_dead_stream_restarts_at_stall(self):
+        cam = self.direct_cam()
+        cam._rtc_request_keyframe = lambda gen: None
+        self.tick(cam, 4)
+        cam.last_buffer = self.now[0]
+        self.tick(cam, 12, rtp=False)                                # nothing arrives at all
+        self.assertIsNone(cam.pipeline)
+        self.assertIn("no frames for", cam.state)
+
+    def test_rtsp_stall_unchanged(self):
+        self.app.sync_cameras()
+        cam = self.app.by_id["driveway"]
+        cam.last_buffer = cam.healthy_since = self.now[0]
+        cam.rtp_in = 999                                             # ignored for RTSP cameras
+        self.now[0] += 11
+        cam.watchdog(self.now[0])
+        self.assertIsNone(cam.pipeline)
+        self.assertIn("stalled: no frames for 11 s", cam.state)
+
+    def test_ice_failure_blames_udp_only_before_first_connection(self):
+        self.assertFalse(self.app.ring_connected_once)
+        self.assertIn("UDP", streamer.ring_ice_failure_reason(False))
+        self.assertNotIn("UDP", streamer.ring_ice_failure_reason(True))
+        cam = self.direct_cam()
+        cam._rtc_connected(cam.gen)
+        self.assertTrue(self.app.ring_connected_once)
+        cam._rtc_ice_failed(cam.gen)
+        self.assertIn("did not complete the connection", cam.error)
+
     def test_failure_backoff_and_stop_when_unwanted(self):
         app = self.app
         app.manager.registry.set_source("ring-mqtt", [self.ring()])

@@ -340,5 +340,32 @@ class TokenStoreTests(unittest.TestCase):
             self.assertEqual(s.hardware_id(), hw)
 
 
+class BatteryKindTests(unittest.TestCase):
+    """ring_doorbell's has_capability("battery") is False for floodlights etc.,
+    but Ring may still report a battery_level (a Floodlight Cam Pro: 100)."""
+
+    @staticmethod
+    def dev(kind, model, cap=False, level=100):
+        return types.SimpleNamespace(kind=kind, model=model, battery_life=level,
+                                     has_capability=lambda c: c == "battery" and cap)
+
+    def test_wired_models_with_a_battery_level_are_not_battery(self):
+        from ringdirect import _is_battery
+        for kind, model in (("floodlight_pro", "Floodlight Cam Pro"), ("cocoa_floodlight", "Floodlight Cam Plus"),
+                            ("hp_cam_v2", "Spotlight Cam Wired"), ("lpd_v4", "Doorbell Pro 2"),
+                            ("stickup_cam_elite", "Stick Up Cam Elite"), ("some_new_kind", "Floodlight Cam Pro 2"),
+                            ("other_new", "Wired Doorbell Plus")):
+            self.assertIs(_is_battery(self.dev(kind, model)), False, kind)
+
+    def test_battery_cameras_stay_battery(self):
+        from ringdirect import _is_battery
+        self.assertIs(_is_battery(self.dev("stickup_cam_lunar", "Stick Up Cam Battery", cap=True)), True)
+        self.assertIs(_is_battery(self.dev("stickup_cam_v4", "Spotlight Cam Battery", cap=True)), True)
+        # not in the library's lists but reports a battery level: battery (as before)
+        self.assertIs(_is_battery(self.dev("doorbell_oyster", "Battery Doorbell Pro")), True)
+        self.assertIs(_is_battery(self.dev("df_doorbell_clownfish", "Battery Doorbell Plus")), True)
+        self.assertIs(_is_battery(self.dev("doorbell_v3", "Doorbell", level=None)), False)
+
+
 if __name__ == "__main__":
     unittest.main()

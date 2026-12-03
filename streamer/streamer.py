@@ -66,6 +66,15 @@ BOOT_WALL = time.time()
 RING_TEST_STAGES = ("Ring account", "Live view requested", "Answer from Ring", "ICE connected",
                     "First video frame", "Stream details")
 RTSP_TEST_STAGES = ("Connect", "First video frame", "Stream details")
+RING_PICTURE_GRACE = 3  # Ring: packets still arrive but no picture -> wait up to this x stall_seconds
+
+
+def ring_ice_failure_reason(connected_before: bool) -> str:
+    """Raw reason for a failed ICE check with Ring (diag.humanize words it).
+    Only suggest blocked UDP while no Ring live view has connected since start."""
+    if connected_before:
+        return "WebRTC connection to Ring failed (ICE) this time; Ring live view has worked since start"
+    return "WebRTC connection to Ring failed (ICE). Outgoing UDP blocked? See README, Ring cameras"
 
 
 def split_credentials(url: str):
@@ -452,6 +461,13 @@ class Camera:
         self.rtc_sid = None       # Ring direct: live-view session id
         self.rtc_pending = []     # local ICE candidates gathered before the session id
         self.rtc_depay = None
+        self.rtc_fb_failed = False  # Ring feedback broke offer creation once: off for this camera
+        self._rtc_fb_logged = False
+        self.rtc_fb_active = False  # this session's offer carries the feedback additions
+        self.rtp_in = 0          # Ring direct: video RTP packets received (pad probe), this session
+        self._rtp_seen = 0
+        self.last_rtp = 0.0       # monotonic time the RTP count last moved (watchdog resolution)
+        self._kf_asked = 0.0      # watchdog: last key-frame request during a picture stall
         # diagnostics
         self.error = None         # last failure reason (humanized, redacted); None once live
         self.last_error_at = None
@@ -588,6 +604,7 @@ class Camera:
 
         self.stats.reset()
         self.codec, self.ice, self.rtp, self.encoders = None, None, None, {}
+        self.rtp_in, self._rtp_seen, self.last_rtp, self._kf_asked = 0, 0, 0.0, 0.0
         if self.kind == "ring":
             self.log(logging.INFO, "starting: requesting a live view from Ring%s",
                      " (battery camera: waking it can take 5-15 s)" if self.battery else "")
@@ -664,6 +681,23 @@ class Camera:
                        "rtcp-fb-nack-pli=(boolean)true, rtcp-fb-ccm-fir=(boolean)true")
     RING_AUDIO_CAPS = ("application/x-rtp, media=audio, encoding-name=OPUS, payload=111, clock-rate=48000, "
                        "encoding-params=(string)2")
+    # Receiver feedback (ring.webrtc_feedback, default on). go2rtc's Ring
+    # client (pion: NACK responder + TWCC sender interceptors) offers the
+    # transport-wide-cc header extension and sends TWCC feedback, and
+    # ring-client-api (werift) sends NACKs. Without any of it Ring's sender
+    # sees only receiver reports and lowers the picture on its own. webrtcbin:
+    # do-nack on the transceiver makes the jitter buffer request
+    # retransmissions (and adds RTX to the offer); an extmap-N field in the
+    # codec caps puts the extension in the offer, and rtpsession then sends
+    # TWCC feedback if Ring's answer keeps it (no answer extmap = no TWCC,
+    # nothing else changes). REMB is not offered: webrtcbin cannot send it.
+    TWCC_URI = "http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01"
+    RING_TWCC_EXT_ID = 3
+    RING_FEEDBACK_CAPS = (', rtcp-fb-transport-cc=(boolean)true, extmap-%d=(string)"%s"'
+                          % (RING_TWCC_EXT_ID, TWCC_URI))
+
+    def _rtc_feedback_on(self) -> bool:
+        return bool(self.app.cfg["ring"].get("webrtc_feedback", True)) and not self.rtc_fb_failed
 
     def _make_ring_webrtcbin(self, gen):
         wb = Gst.ElementFactory.make("webrtcbin", "ring")
@@ -674,7 +708,31 @@ class Camera:
         wb.set_property("latency", self.app.cfg["encoder"]["rtsp_latency_ms"])
         recv = GstWebRTC.WebRTCRTPTransceiverDirection.RECVONLY
         wb.emit("add-transceiver", recv, Gst.Caps.from_string(self.RING_AUDIO_CAPS))
-        wb.emit("add-transceiver", recv, Gst.Caps.from_string(self.RING_VIDEO_CAPS))
+        fb = self._rtc_feedback_on()
+        caps, twcc = None, False
+        if fb:
+            try:
+                caps = Gst.Caps.from_string(self.RING_VIDEO_CAPS + self.RING_FEEDBACK_CAPS)
+                twcc = caps is not None
+            except Exception:
+                caps = None
+        if caps is None:
+            caps = Gst.Caps.from_string(self.RING_VIDEO_CAPS)
+        vt = wb.emit("add-transceiver", recv, caps)
+        nack = False
+        if fb and vt is not None:
+            try:
+                vt.set_property("do-nack", True)
+                nack = True
+            except Exception as e:
+                self.log(logging.DEBUG, "do-nack not available: %s", e)
+        self.rtc_fb_active = fb and (nack or twcc)
+        what = ("feedback to Ring: NACK retransmission requests %s, transport-wide congestion feedback %s"
+                % ("on" if nack else "unavailable", "offered" if twcc else "unavailable")) if fb else \
+            ("feedback to Ring is off (%s)" % ("it broke the offer earlier" if self.rtc_fb_failed
+                                               else "ring.webrtc_feedback = false"))
+        self.log(logging.DEBUG if self._rtc_fb_logged else logging.INFO, "%s", what)
+        self._rtc_fb_logged = True
         wb.connect("on-negotiation-needed", self._rtc_negotiation_needed, gen)
         wb.connect("on-ice-candidate", self._rtc_local_candidate, gen)
         wb.connect("pad-added", self._rtc_pad_added)
@@ -692,12 +750,19 @@ class Camera:
             reply = promise.get_reply()
             offer = reply.get_value("offer") if reply is not None else None
             if offer is None:
-                GLib.idle_add(self._rtc_fail, gen, "webrtcbin could not create an offer")
+                GLib.idle_add(self._rtc_offer_failed, gen, "webrtcbin could not create an offer")
                 return
             wb.emit("set-local-description", offer, None)
             GLib.idle_add(self._rtc_send_offer, offer.sdp.as_text(), gen)
         except Exception as e:
-            GLib.idle_add(self._rtc_fail, gen, f"creating the offer failed: {e}")
+            GLib.idle_add(self._rtc_offer_failed, gen, f"creating the offer failed: {e}")
+
+    def _rtc_offer_failed(self, gen, reason):
+        if gen == self.gen and self.pipeline is not None and self.rtc_fb_active and not self.rtc_fb_failed:
+            # never let the optional feedback additions stop live view: retry without them
+            self.rtc_fb_failed = True
+            self.log(logging.WARNING, "%s with feedback to Ring on; turning it off for this camera", reason)
+        return self._rtc_fail(gen, reason)
 
     def _rtc_send_offer(self, sdp, gen):
         if gen != self.gen or self.pipeline is None:
@@ -744,6 +809,10 @@ class Camera:
             video = re.search(r"(?m)^m=video (\d+)", data)
             if video and video.group(1) == "0":
                 self.log(logging.WARNING, "Ring's answer rejects the video section (port 0)")
+            try:
+                self.log(logging.INFO, "Ring's answer, %s", diag.sdp_media_summary(data, "video"))
+            except Exception as e:
+                self.log(logging.DEBUG, "answer summary: %s", e)
             self.log(logging.INFO, "Ring answered; connecting")
             self.stage = "connecting to Ring"
             self.test_mark("Answer from Ring", True,
@@ -773,13 +842,22 @@ class Camera:
         except Exception:
             return
         if st == GstWebRTC.WebRTCICEConnectionState.FAILED:
-            GLib.idle_add(self._rtc_fail, gen, "WebRTC connection to Ring failed (ICE). Outgoing UDP "
-                          "blocked? See README, Ring cameras")
+            GLib.idle_add(self._rtc_ice_failed, gen)
         elif st in (GstWebRTC.WebRTCICEConnectionState.CONNECTED, GstWebRTC.WebRTCICEConnectionState.COMPLETED):
             GLib.idle_add(self._rtc_connected, gen)
 
+    def _rtc_ice_failed(self, gen):
+        # Blame the container's network only while no Ring live view has ever
+        # connected since start; otherwise UDP demonstrably works and it was
+        # Ring / the camera this time (busy, asleep, weak Wi-Fi).
+        return self._rtc_fail(gen, ring_ice_failure_reason(getattr(self.app, "ring_connected_once", False)))
+
     def _rtc_connected(self, gen):
         if gen == self.gen and self.pipeline is not None:
+            try:
+                self.app.ring_connected_once = True
+            except Exception:
+                pass
             self.ice = dict(self.ice or {}, state="connected")
             self.stage = "waiting for video" + (" (camera waking)" if self.battery else "")
             self.test_mark("ICE connected", True, "media path to Ring is up")
@@ -798,6 +876,10 @@ class Camera:
                 self.log(logging.ERROR, "Ring sends %s video; only H.264 and H.265 are supported", enc_name)
                 GLib.idle_add(lambda: self.schedule_restart("unsupported codec") and False)
                 return
+            try:   # RTP arriving at all? (watchdog: weak stream vs. dead session)
+                pad.add_probe(Gst.PadProbeType.BUFFER | Gst.PadProbeType.BUFFER_LIST, self._probe_rtp)
+            except Exception as e:
+                self.log(logging.DEBUG, "RTP counter: %s", e)
             self._link_decoder(pad, codec, from_ring=True)
             return
         # audio (or anything else): drop it, but keep the pad linked
@@ -943,6 +1025,7 @@ class Camera:
         if self.pipeline is None or self.restart_timer:
             return
         stall = self.app.cfg["encoder"]["stall_seconds"]
+        rtp_flowing = self._rtp_flowing(now, stall) if self.kind == "ring" else False
         if self.last_buffer == 0.0:
             first = max(45.0 if self.kind != "rtsp" else 30.0, stall * 3)
             if now - self.started_at > first:
@@ -956,13 +1039,40 @@ class Camera:
                 self.schedule_restart(f"no video within {int(now - self.started_at)} s ({why})")
             return
         if now - self.last_buffer > stall:
+            gap = now - self.last_buffer
+            if rtp_flowing and gap <= stall * RING_PICTURE_GRACE:
+                # Weak Ring stream (packet loss, long key-frame interval): the
+                # session is alive, a new session would only re-wake the camera.
+                # Ask for a key frame and give it more time.
+                if now - self._kf_asked >= stall:
+                    self._kf_asked = now
+                    self.log(logging.INFO, "no picture for %d s but video packets still arrive (weak stream); "
+                             "asked Ring for a key frame, waiting up to %d s", int(gap),
+                             int(stall * RING_PICTURE_GRACE))
+                    try:
+                        self._rtc_request_keyframe(self.gen)
+                    except Exception as e:
+                        self.log(logging.DEBUG, "key frame request: %s", e)
+                return
+            if self.kind == "ring" and rtp_flowing:
+                why = f"stream stopped: no frames for {int(gap)} s although video packets kept arriving"
+            else:
+                why = f"stream stopped: no frames for {int(gap)} s"
             if self.on_demand:
-                self._session_over(f"stream stopped: no frames for {int(now - self.last_buffer)} s")
+                self._session_over(why)
             else:
                 self.schedule_restart(f"stalled: no frames for {int(now - self.last_buffer)} s")
             return
         if self.healthy_since and now - self.healthy_since > 60 and self.failures:
             self.failures = 0
+
+    def _rtp_flowing(self, now, stall) -> bool:
+        """Ring: did video RTP arrive within the last stall seconds? Called on
+        every watchdog tick so last_rtp follows the probe's counter."""
+        n = self.rtp_in
+        if n != self._rtp_seen:
+            self._rtp_seen, self.last_rtp = n, now
+        return bool(self.last_rtp) and now - self.last_rtp <= stall
 
     # ---- source side
     def _on_select_stream(self, src, num, caps):
@@ -1208,6 +1318,10 @@ class Camera:
                 self.stats.on_data(buf.get_size(), not buf.has_flags(Gst.BufferFlags.DELTA_UNIT))
         except Exception:
             pass
+        return Gst.PadProbeReturn.OK
+
+    def _probe_rtp(self, pad, info):
+        self.rtp_in += 1          # just a counter; the watchdog turns it into "last seen"
         return Gst.PadProbeReturn.OK
 
     def _probe_out(self, pad, info):
@@ -1985,6 +2099,9 @@ class App:
         self._sync_pending = False
         self._demand_pending = False
         self.stale_before: dict[str, float] = {}
+        # any Ring live view reached ICE "connected" since start (then a later
+        # ICE failure is not blamed on blocked UDP, see ring_ice_failure_reason)
+        self.ring_connected_once = False
         self.by_id: dict[str, Camera] = {}      # replaced, never mutated (read from other threads)
         self.manager = Manager(cfg, data_dir, on_change=self._entries_changed)
         self.manager.state_fn = self.cam_state

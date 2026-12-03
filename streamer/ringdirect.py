@@ -34,6 +34,7 @@ import asyncio
 import importlib
 import logging
 import os
+import re
 import threading
 import time
 import uuid
@@ -149,12 +150,34 @@ class Backoff:
         self.n = 0
 
 
+# Mains-only Ring models (device "kind" values from python-ring-doorbell's
+# const.py: floodlight, wired spotlight, stick-up elite/wired, indoor, wired
+# and pro/elite doorbells). Ring still reports a battery_level for some of
+# them (a Floodlight Cam Pro says 100), which must not make them "battery".
+WIRED_KINDS = frozenset({
+    "hp_cam_v1", "floodlight_v2", "floodlight_pro", "cocoa_floodlight",      # Floodlight Cam (Wired/Plus/Pro)
+    "hp_cam_v2", "spotlightw_v2",                                            # Spotlight Cam Wired
+    "stickup_cam_elite", "stickup_cam_wired",                                # Stick Up Cam Elite / Wired
+    "stickup_cam_mini", "stickup_cam_mini_v2", "stickup_cam_mini_ptz_v1",    # Indoor Cam
+    "lpd_v1", "lpd_v2", "lpd_v3", "lpd_v4", "jbox_v1",                       # Doorbell Pro / Pro 2 / Elite
+    "doorbell_graham_cracker",                                               # Doorbell Wired
+})
+_WIRED_MODEL = re.compile(r"(?i)floodlight|wired|elite|indoor|plug-?\s?in|doorbell pro\b")
+
+
 def _is_battery(dev) -> bool | None:
     try:
         if dev.has_capability("battery"):
             return True
     except Exception:
         pass
+    try:
+        kind = str(getattr(dev, "kind", "") or "").lower()
+        model = str(getattr(dev, "model", "") or "")
+    except Exception:
+        kind, model = "", ""
+    if kind in WIRED_KINDS or (_WIRED_MODEL.search(model) and "battery" not in model.lower()):
+        return False
     try:
         return dev.battery_life is not None
     except Exception:
